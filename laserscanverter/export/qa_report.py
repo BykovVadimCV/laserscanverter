@@ -332,25 +332,52 @@ def _run_roundtrip_geometry_audit(
                 f"Wall {wall_el.Name} axis round-trip error {wall_err * 1000.0:.2f} mm > 1.0 mm"
             )
 
-    # Verify IfcRelConnectsPathElements ATSTART/ATEND match actual world endpoints
+    # Verify IfcRelConnectsPathElements ATSTART/ATEND match Tier 4 WallJunction world endpoints
+    junction_lookup: dict[tuple[str, int, int], list[tuple[str, str]]] = {}
+    for graph in graphs:
+        storey_label = graph.label or f"L{graph.level_id + 1}"
+        for junc in graph.junctions:
+            junction_lookup.setdefault((storey_label, junc.wall_a_id, junc.wall_b_id), []).append(
+                (junc.end_a, junc.end_b)
+            )
+
     for rel in ifc_model.by_type("IfcRelConnectsPathElements"):
         el_a = rel.RelatingElement
         el_b = rel.RelatedElement
         if el_a.id() not in axis_world_by_ifc_id or el_b.id() not in axis_world_by_ifc_id:
             continue
+        pset_a = util_element.get_pset(el_a, "Pset_LaserScanverterQA") or {}
+        pset_b = util_element.get_pset(el_b, "Pset_LaserScanverterQA") or {}
+        wid_a = pset_a.get("WallID")
+        wid_b = pset_b.get("WallID")
+        storey_name = str(getattr(util_element.get_container(el_a), "Name", "") or "")
+        if wid_a is None or wid_b is None:
+            continue
+        t4_ends = junction_lookup.get((storey_name, int(wid_a), int(wid_b)))
+        if not t4_ends:
+            continue
+        exp_end_a, exp_end_b = t4_ends.pop(0)
         a_start, _, a_end = axis_world_by_ifc_id[el_a.id()]
         b_start, _, b_end = axis_world_by_ifc_id[el_b.id()]
-        if rel.RelatingConnectionType in ("ATSTART", "ATEND") and rel.RelatedConnectionType in (
-            "ATSTART",
-            "ATEND",
-        ):
-            pt_a = a_start if rel.RelatingConnectionType == "ATSTART" else a_end
-            pt_b = b_start if rel.RelatedConnectionType == "ATSTART" else b_end
-            dist_xy = float(np.hypot(pt_a[0] - pt_b[0], pt_a[1] - pt_b[1]))
-            if dist_xy > 0.05:
+        seg_a = wall_by_key.get((storey_name, int(wid_a)))
+        seg_b = wall_by_key.get((storey_name, int(wid_b)))
+        if seg_a is not None and rel.RelatingConnectionType in ("ATSTART", "ATEND"):
+            got_a = a_start[:2] if rel.RelatingConnectionType == "ATSTART" else a_end[:2]
+            exp_a = np.array(seg_a.p1_xy if exp_end_a == "ATSTART" else seg_a.p2_xy)
+            err_a = float(np.linalg.norm(got_a - exp_a))
+            if err_a > WALL_AXIS_TOL_M:
                 errors.append(
-                    f"Junction {el_a.Name}({rel.RelatingConnectionType})-"
-                    f"{el_b.Name}({rel.RelatedConnectionType}) endpoint mismatch {dist_xy:.3f} m"
+                    f"Junction {el_a.Name}({rel.RelatingConnectionType}) endpoint error "
+                    f"{err_a * 1000.0:.2f} mm > 1.0 mm"
+                )
+        if seg_b is not None and rel.RelatedConnectionType in ("ATSTART", "ATEND"):
+            got_b = b_start[:2] if rel.RelatedConnectionType == "ATSTART" else b_end[:2]
+            exp_b = np.array(seg_b.p1_xy if exp_end_b == "ATSTART" else seg_b.p2_xy)
+            err_b = float(np.linalg.norm(got_b - exp_b))
+            if err_b > WALL_AXIS_TOL_M:
+                errors.append(
+                    f"Junction {el_b.Name}({rel.RelatedConnectionType}) endpoint error "
+                    f"{err_b * 1000.0:.2f} mm > 1.0 mm"
                 )
 
     # Verify IfcOpeningElement depth > host wall thickness

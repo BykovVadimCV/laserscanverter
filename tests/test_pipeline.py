@@ -167,19 +167,29 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(tmp_path: Path) -> None
     assert cli_main(["qa", str(corrupt_ifc)]) != 0
 
 
+def _scan_dirs(tmp_path: Path, name: str) -> tuple[Path, Path | None]:
+    archive_root = os.environ.get("LASERSCANVERTER_DEBUG_ARCHIVE_DIR")
+    if archive_root:
+        out_dir = Path(archive_root) / name
+        return out_dir, out_dir / "debug"
+    return tmp_path / f"{name}_out", None
+
+
 @pytest.mark.skipif(not (REAL_E57_DIR and BEST_WALL_PT), reason=REAL_SKIP_REASON)
 def test_t5_r1_4012_end_to_end_ifc4_export(tmp_path: Path) -> None:
     """T5-R1: Real 4012 (21.9M pts) end-to-end Tiers 1-5 export and round-trip audit."""
     e57_path, ckpt_path = _real_paths("4012_Mikluhi-Maklaya-3-793.e57")
     if not e57_path.is_file():
         pytest.skip(f"Missing real scan: {e57_path}")
+    out_dir, debug_dir = _scan_dirs(tmp_path, "4012")
     artifact = run_pipeline(
         PipelineConfig(
             e57_path=e57_path,
             checkpoint_path=ckpt_path,
-            out_dir=tmp_path / "4012_out",
+            out_dir=out_dir,
             verify_crc="header_xml",
             render_qa_plots=True,
+            debug_dir=debug_dir,
         )
     )
     audit = artifact.validation
@@ -201,13 +211,15 @@ def test_t5_r2_barklaya_duplex_ifc4_export(tmp_path: Path) -> None:
     e57_path, ckpt_path = _real_paths("Barklaya_14_42.e57")
     if not e57_path.is_file():
         pytest.skip(f"Missing real scan: {e57_path}")
+    out_dir, debug_dir = _scan_dirs(tmp_path, "barklaya")
     artifact = run_pipeline(
         PipelineConfig(
             e57_path=e57_path,
             checkpoint_path=ckpt_path,
-            out_dir=tmp_path / "barklaya_out",
+            out_dir=out_dir,
             verify_crc="header_xml",
             render_qa_plots=True,
+            debug_dir=debug_dir,
         )
     )
     audit = artifact.validation
@@ -224,13 +236,15 @@ def test_t5_r3_kzn_eclair_commercial_ifc4_export(tmp_path: Path) -> None:
     e57_path, ckpt_path = _real_paths("kzn_eclair_200826_0_3mm.e57")
     if not e57_path.is_file():
         pytest.skip(f"Missing real scan: {e57_path}")
+    out_dir, debug_dir = _scan_dirs(tmp_path, "kzn_eclair")
     artifact = run_pipeline(
         PipelineConfig(
             e57_path=e57_path,
             checkpoint_path=ckpt_path,
-            out_dir=tmp_path / "kzn_eclair_out",
+            out_dir=out_dir,
             verify_crc="header_xml",
             render_qa_plots=True,
+            debug_dir=debug_dir,
         )
     )
     audit = artifact.validation

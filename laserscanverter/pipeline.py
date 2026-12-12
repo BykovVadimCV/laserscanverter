@@ -135,18 +135,19 @@ def _extract_stairwell_voids(
 
 
 def _build_other_level_overlap_mask(
+    raster: Any,
     target_env: Any,
     all_envs: tuple[Any, ...],
 ) -> np.ndarray | None:
-    """Project other stories' interior hull masks onto target_env's 2 cm BEV grid."""
+    """Project other stories' interior hull masks onto the 2 cm BEV raster grid."""
     if len(all_envs) < 2:
         return None
-    h_hull, w_hull = target_env.interior_hull_mask.shape
-    overlap = np.zeros((h_hull, w_hull), dtype=np.bool_)
-    tx0, ty0 = target_env.hull_origin_xy
-    t_cell = target_env.hull_cell_m
-    xs = tx0 + (np.arange(w_hull, dtype=np.float64) + 0.5) * t_cell
-    ys = ty0 + (np.arange(h_hull, dtype=np.float64) + 0.5) * t_cell
+    h_bev, w_bev = raster.shape_hw
+    overlap = np.zeros((h_bev, w_bev), dtype=np.bool_)
+    tx0, ty0 = raster.origin_xy
+    t_cell = raster.pixel_m
+    xs = tx0 + (np.arange(w_bev, dtype=np.float64) + 0.5) * t_cell
+    ys = ty0 + (np.arange(h_bev, dtype=np.float64) + 0.5) * t_cell
     grid_x, grid_y = np.meshgrid(xs, ys)
 
     for other in all_envs:
@@ -321,7 +322,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     channels=model_meta.channel_names,
                     pixel_m=model_meta.pixel_m,
                 )
-                overlap_mask = _build_other_level_overlap_mask(env, envelopes)
+                overlap_mask = _build_other_level_overlap_mask(raster, env, envelopes)
                 bundle = infer_bev(
                     raster,
                     model,

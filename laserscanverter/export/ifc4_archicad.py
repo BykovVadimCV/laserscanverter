@@ -869,15 +869,18 @@ def export_ifc4_archicad(
             end_b = (
                 _swap_connection_end(junction.end_b) if key_b in flipped_walls else junction.end_b
             )
-            rel = api["geometry"].connect_path(
-                ifc_file,
-                relating_element=wall_el_by_key[key_a],
-                related_element=wall_el_by_key[key_b],
-                relating_connection=end_a,
-                related_connection=end_b,
+            prio_a = max(0, min(100, int(junction.priority_a)))
+            prio_b = max(0, min(100, int(junction.priority_b)))
+            ifc_file.create_entity(
+                "IfcRelConnectsPathElements",
+                GlobalId=_new_guid(),
+                RelatingElement=wall_el_by_key[key_a],
+                RelatedElement=wall_el_by_key[key_b],
+                RelatingPriorities=[prio_a],
+                RelatedPriorities=[prio_b],
+                RelatingConnectionType=end_a,
+                RelatedConnectionType=end_b,
             )
-            rel.RelatingPriorities = [int(junction.priority_a)]
-            rel.RelatedPriorities = [int(junction.priority_b)]
 
     # Phase 8: Hosted openings, doors, and windows
     for graph in ordered_graphs:
