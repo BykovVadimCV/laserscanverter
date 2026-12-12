@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, IntFlag
 
 import numpy as np
 
@@ -245,3 +245,193 @@ class PointChunk:
     rgb: np.ndarray | None = None
     row_col: np.ndarray | None = None
     dropped_invalid: int = 0
+
+
+class EmptyPointCloudError(ValueError):
+    """Raised when Tier 2 preprocessing receives zero valid points."""
+
+
+class VoxelFlags(IntFlag):
+    """Bitmask flags stored per voxel in VoxelField.flags (uint8)."""
+
+    NONE = 0
+    IS_PLANAR = 1 << 0
+    IS_VERTICAL = 1 << 1
+    IS_HORIZONTAL = 1 << 2
+    IS_INTERIOR = 1 << 3
+    IS_NON_VIRTUAL = 1 << 4
+    NORMALS_ORIENTED = 1 << 5
+
+
+class NormalSource(str, Enum):
+    PRECOMPUTED_VERIFIED = "precomputed_verified"
+    PCA_BILATERAL = "pca_bilateral"
+    PCA_BILATERAL_RAY_ORIENTED = "pca_bilateral_ray_oriented"
+
+
+@dataclass(frozen=True)
+class PreprocessWarning:
+    code: str
+    module: str
+    station_id: int | None
+    message: str
+
+
+@dataclass(frozen=True)
+class NormalVerificationReport:
+    """Statistical audit outcome comparing E57 normalX/Y/Z against local Bilateral PCA."""
+
+    had_precomputed_normals: bool
+    decision: str
+    sample_planar_count: int
+    median_pca_angle_deg: float | None
+    p90_pca_angle_deg: float | None
+    frac_within_15deg: float | None
+    median_ray_angle_deg: float | None
+
+
+@dataclass(frozen=True, eq=False)
+class MirrorSeed:
+    """Optional calibrated 2D panorama mask seed passed into reflect_filter."""
+
+    image_id: int
+    station_id: int | None
+    camera_origin_world: np.ndarray
+    boundary_rays_world: np.ndarray
+    label: str
+    confidence: float
+
+    def __post_init__(self) -> None:
+        self.camera_origin_world.flags.writeable = False
+        self.boundary_rays_world.flags.writeable = False
+
+
+@dataclass(frozen=True, eq=False)
+class MirrorAperture:
+    """Confirmed 2D reflective aperture on a vertical plane for one structured station."""
+
+    station_id: int
+    normal: np.ndarray
+    d: float
+    u_axis: np.ndarray
+    v_axis: np.ndarray
+    origin_on_plane: np.ndarray
+    u_bounds: tuple[float, float]
+    v_bounds: tuple[float, float]
+    match_ratio: float
+    touches_floor: bool
+    panorama_seeded: bool
+    virtual_point_count: int
+
+    def __post_init__(self) -> None:
+        self.normal.flags.writeable = False
+        self.u_axis.flags.writeable = False
+        self.v_axis.flags.writeable = False
+        self.origin_on_plane.flags.writeable = False
+
+
+@dataclass(frozen=True)
+class ReflectionReport:
+    """Immutable audit summary emitted by preprocess.reflect_filter."""
+
+    schema_version: str
+    executed: bool
+    skipped_reason: str | None
+    stations_evaluated: int
+    stations_pass2_run: int
+    stations_pass2_skipped: int
+    total_input_points: int
+    total_virtual_points_removed: int
+    apertures: tuple[MirrorAperture, ...]
+    warnings: tuple[PreprocessWarning, ...]
+
+
+@dataclass(frozen=True, eq=False)
+class VoxelField:
+    """Immutable 3 cm (or adaptive 4 cm) sparse voxel field in shifted world metres."""
+
+    schema_version: str
+    voxel_m: float
+    key_encoding: str
+    local_origin_shift: tuple[float, float, float]
+    total_raw_points_ingested: int
+    packed_keys: np.ndarray
+    xyz: np.ndarray
+    counts: np.ndarray
+    z_min: np.ndarray
+    z_max: np.ndarray
+    normals: np.ndarray
+    planarity: np.ndarray
+    linearity: np.ndarray
+    curvature: np.ndarray
+    gap_frac: np.ndarray
+    flags: np.ndarray
+    primary_sid: np.ndarray
+    intensity_mean: np.ndarray | None
+    rgb_mean: np.ndarray | None
+    normal_source: NormalSource
+    normal_audit: NormalVerificationReport
+    peak_ram_mb_measured: float
+    warnings: tuple[PreprocessWarning, ...]
+
+    def __post_init__(self) -> None:
+        for arr in (
+            self.packed_keys,
+            self.xyz,
+            self.counts,
+            self.z_min,
+            self.z_max,
+            self.normals,
+            self.planarity,
+            self.linearity,
+            self.curvature,
+            self.gap_frac,
+            self.flags,
+            self.primary_sid,
+        ):
+            arr.flags.writeable = False
+        if self.intensity_mean is not None:
+            self.intensity_mean.flags.writeable = False
+        if self.rgb_mean is not None:
+            self.rgb_mean.flags.writeable = False
+
+
+@dataclass(frozen=True, eq=False)
+class LevelEnvelope:
+    """Immutable per-story spatially varying elevation envelope and exterior-rejection masks."""
+
+    schema_version: str
+    level_id: int
+    label: str
+    z_floor_median_m: float
+    z_ceil_median_m: float
+    z_bounds_m: tuple[float, float]
+    hf_origin_xy: tuple[float, float]
+    hf_cell_m: float
+    z_floor_grid: np.ndarray
+    z_ceil_grid: np.ndarray
+    z_floor_observed_mask: np.ndarray
+    z_ceil_observed_mask: np.ndarray
+    hull_origin_xy: tuple[float, float]
+    hull_cell_m: float
+    interior_hull_mask: np.ndarray
+    bev_context_mask: np.ndarray
+    alpha_boundary_xy: np.ndarray | None
+    ceiling_coverage_ratio: float
+    seeded_by_cameras: bool
+    camera_origins_xy: np.ndarray
+    warnings: tuple[PreprocessWarning, ...]
+
+    def __post_init__(self) -> None:
+        for arr in (
+            self.z_floor_grid,
+            self.z_ceil_grid,
+            self.z_floor_observed_mask,
+            self.z_ceil_observed_mask,
+            self.interior_hull_mask,
+            self.bev_context_mask,
+            self.camera_origins_xy,
+        ):
+            arr.flags.writeable = False
+        if self.alpha_boundary_xy is not None:
+            self.alpha_boundary_xy.flags.writeable = False
