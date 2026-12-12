@@ -694,9 +694,42 @@ def test_t2_u6_level_isolation_duplex_cafe_and_open_ceiling() -> None:
     assert any(w.code == "OPEN_CEILING_FALLBACK" for w in wh_levels[0].warnings)
 
 
-@pytest.mark.skip(reason="Deferred until Tier 3 bev_raster.py is implemented")
 def test_t2_u7_plannet_8ch_distribution_parity() -> None:
-    raise NotImplementedError
+    from laserscanverter.perception.bev_raster import StreamingBEVRasterizer
+
+    rng = np.random.default_rng(77)
+    step = 0.04
+    shell = _build_room_shell(0.0, 5.0, 0.0, 4.0, 0.0, 2.8, step, rng)
+    wall_y0 = _sample_plane_grid((0.0, 5.0), (0.0, 0.0), (0.0, 2.8), step, rng, noise_m=0.002)
+    # Interior furniture clutter (sofa + table) that must remain intact for PlanNet channels 0..7.
+    sofa = rng.uniform([1.0, 1.5, 0.2], [2.5, 2.3, 0.9], size=(4_000, 3))
+    table = rng.uniform([3.0, 1.2, 0.6], [4.2, 2.2, 1.2], size=(3_000, 3))
+    non_virtual_pts = np.vstack((shell, wall_y0, sofa, table))
+
+    manifest = _make_manifest()
+    core = StreamingVoxelCore(voxel_m=0.03)
+    chunk = PointChunk(station_id=0, chunk_index=0, xyz=non_virtual_pts)
+    core.accumulate_chunk(chunk)
+    vf = core.finalize(manifest)
+    levels = isolate_levels(vf, manifest, LevelIsolationConfig())
+    env = levels[0]
+
+    # Rasterize clutter-intact non_virtual_xyz in 1 batch vs 4 streamed chunks.
+    r_full = StreamingBEVRasterizer(env)
+    r_full.accumulate_chunk(chunk)
+    bev_full = r_full.finalize(voxel_field=vf)
+
+    r_stream = StreamingBEVRasterizer(env)
+    for idx, part in enumerate(np.array_split(non_virtual_pts, 4)):
+        r_stream.accumulate_chunk(PointChunk(station_id=0, chunk_index=idx, xyz=part))
+    bev_stream = r_stream.finalize(voxel_field=vf)
+
+    assert float(np.max(np.abs(bev_full.tensor - bev_stream.tensor))) < 1e-6
+    for ch_idx in range(8):
+        mass_full = float(bev_full.tensor[ch_idx].sum())
+        mass_stream = float(bev_stream.tensor[ch_idx].sum())
+        if mass_full > 0.0:
+            assert abs(mass_full - mass_stream) / mass_full < 1e-6
 
 
 @pytest.mark.slow

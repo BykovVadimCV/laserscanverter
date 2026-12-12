@@ -16,6 +16,26 @@ BEV_CHANNELS_8: tuple[str, ...] = (
     "below_floor",
 )
 
+BEV_CHANNELS_14: tuple[str, ...] = BEV_CHANNELS_8 + (
+    "lintel_occ",
+    "planarity",
+    "vert_normal_frac",
+    "cos2_normal",
+    "sin2_normal",
+    "ceil_contact",
+)
+
+SEM_CLASSES_8: tuple[str, ...] = (
+    "outside",
+    "room",
+    "wall",
+    "door",
+    "window",
+    "full_opening",
+    "furniture_mep",
+    "stair_slab_opening",
+)
+
 
 class ScanTopology(str, Enum):
     STRUCTURED_MULTISTATION = "structured_multistation"
@@ -435,3 +455,159 @@ class LevelEnvelope:
             arr.flags.writeable = False
         if self.alpha_boundary_xy is not None:
             self.alpha_boundary_xy.flags.writeable = False
+
+
+@dataclass(frozen=True, eq=False)
+class BEVRasterBundle:
+    """Immutable story-normalized 2 cm BEV tensor and physical gating masks for one level."""
+
+    schema_version: str
+    level_id: int
+    label: str
+    origin_xy: tuple[float, float]
+    local_origin_shift: tuple[float, float, float]
+    pixel_m: float
+    shape_hw: tuple[int, int]
+    channel_names: tuple[str, ...]
+    tensor: np.ndarray
+    seen_mask: np.ndarray
+    bev_context_mask: np.ndarray
+    interior_hull_mask: np.ndarray
+    deep_below_mask: np.ndarray
+    sloped_stair_mask: np.ndarray
+    z_floor_med_m: float
+    z_ceil_med_m: float
+    n_points_rasterized: int
+
+    def __post_init__(self) -> None:
+        if self.pixel_m <= 0.0:
+            raise ValueError(f"pixel_m must be positive, got {self.pixel_m}")
+        height, width = self.shape_hw
+        expected_shape = (len(self.channel_names), height, width)
+        if self.tensor.shape != expected_shape:
+            raise ValueError(
+                f"tensor shape {self.tensor.shape} does not match expected {expected_shape}"
+            )
+        if self.tensor.dtype != np.float32:
+            raise ValueError(f"tensor dtype must be float32, got {self.tensor.dtype}")
+        for name, mask in (
+            ("seen_mask", self.seen_mask),
+            ("bev_context_mask", self.bev_context_mask),
+            ("interior_hull_mask", self.interior_hull_mask),
+            ("deep_below_mask", self.deep_below_mask),
+            ("sloped_stair_mask", self.sloped_stair_mask),
+        ):
+            if mask.shape != (height, width):
+                raise ValueError(
+                    f"{name} shape {mask.shape} does not match shape_hw {(height, width)}"
+                )
+            if mask.dtype != np.bool_:
+                raise ValueError(f"{name} dtype must be bool, got {mask.dtype}")
+            mask.flags.writeable = False
+        self.tensor.flags.writeable = False
+
+
+@dataclass(frozen=True)
+class ModelMetadata:
+    """Immutable audited checkpoint descriptor emitted by model_registry.describe_checkpoint."""
+
+    schema_version: str
+    checkpoint_path: str
+    sha256: str
+    model_role: str
+    arch: str
+    in_channels: int
+    channel_names: tuple[str, ...]
+    class_names: tuple[str, ...]
+    aux_heads: tuple[str, ...]
+    param_count: int
+    pixel_m: float
+    temperature: float
+    license_id: str
+    expanded_from_channels: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.pixel_m <= 0.0:
+            raise ValueError(f"pixel_m must be positive, got {self.pixel_m}")
+        if self.temperature <= 0.0:
+            raise ValueError(f"temperature must be positive, got {self.temperature}")
+        if len(self.channel_names) != self.in_channels:
+            raise ValueError(
+                f"in_channels={self.in_channels} does not match "
+                f"len(channel_names)={len(self.channel_names)}"
+            )
+
+
+@dataclass(frozen=True, eq=False)
+class SemanticBEVBundle:
+    """Immutable calibrated neural perception output handed from Tier 3 to Tier 4."""
+
+    schema_version: str
+    level_id: int
+    label: str
+    origin_xy: tuple[float, float]
+    local_origin_shift: tuple[float, float, float]
+    pixel_m: float
+    shape_hw: tuple[int, int]
+    class_names: tuple[str, ...]
+    model_meta: ModelMetadata
+    sem: np.ndarray
+    prob: np.ndarray
+    entropy: np.ndarray
+    margin: np.ndarray
+    tta_var: np.ndarray
+    seen_mask: np.ndarray
+    dist_m: np.ndarray | None
+    orient_cos2_sin2: np.ndarray | None
+    heights_m: np.ndarray | None
+    class7_gated_mask: np.ndarray
+    class7_blobs_kept: int
+    class7_blobs_suppressed: int
+    inference_device: str
+    inference_elapsed_s: float
+    peak_vram_mb: float | None
+
+    def __post_init__(self) -> None:
+        if self.pixel_m <= 0.0:
+            raise ValueError(f"pixel_m must be positive, got {self.pixel_m}")
+        height, width = self.shape_hw
+        if self.sem.shape != (height, width) or self.sem.dtype != np.uint8:
+            raise ValueError(
+                f"sem must be uint8 {(height, width)}, got {self.sem.dtype} {self.sem.shape}"
+            )
+        if self.prob.shape != (len(self.class_names), height, width):
+            raise ValueError(
+                f"prob shape {self.prob.shape} does not match "
+                f"{(len(self.class_names), height, width)}"
+            )
+        for arr in (
+            self.sem,
+            self.prob,
+            self.entropy,
+            self.margin,
+            self.tta_var,
+            self.seen_mask,
+            self.class7_gated_mask,
+        ):
+            arr.flags.writeable = False
+        if self.dist_m is not None:
+            self.dist_m.flags.writeable = False
+        if self.orient_cos2_sin2 is not None:
+            self.orient_cos2_sin2.flags.writeable = False
+        if self.heights_m is not None:
+            self.heights_m.flags.writeable = False
+
+
+@dataclass(frozen=True)
+class PanoramaOpeningPrior:
+    """Optional Apache-2.0 panorama vision sidecar prior projected into shifted world 3D."""
+
+    schema_version: str
+    label: str
+    p1_xy: tuple[float, float]
+    p2_xy: tuple[float, float]
+    z_sill_m: float
+    z_head_m: float
+    confidence: float
+    supporting_image_ids: tuple[int, ...]
+    sidecar_model: str
