@@ -604,18 +604,14 @@ def test_real_scan_kzn_eclair_streaming_and_memory() -> None:
         total_valid = 0
         total_dropped = 0
         with E57Stream(path, chunk_size=2_000_000) as stream:
-            chunk_iter = stream.iter_all_chunks(
+            for chunk in stream.iter_all_chunks(
                 need_normals=True,
                 need_intensity=True,
                 need_rgb=True,
-            )
-            while True:
-                chunk = next(chunk_iter, None)
-                if chunk is None:
-                    break
+                reuse_buffers=True,
+            ):
                 total_valid += len(chunk.xyz)
                 total_dropped += chunk.dropped_invalid
-                del chunk
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -628,3 +624,28 @@ def test_real_scan_kzn_eclair_streaming_and_memory() -> None:
         f"tracemalloc peak {peak_bytes / 1e6:.1f} MB "
         f"({peak_bytes / (1024 * 1024):.1f} MiB) >= 120 MB"
     )
+
+
+def test_reuse_buffers_parity_and_shared_backing(tmp_path: Path) -> None:
+    pts = np.column_stack(
+        (
+            np.linspace(1.0, 10.0, 250, dtype=np.float64),
+            np.linspace(-5.0, 5.0, 250, dtype=np.float64),
+            np.linspace(0.5, 3.0, 250, dtype=np.float64),
+        )
+    )
+    path = tmp_path / "reuse.e57"
+    write_synthetic_e57(path, scans=[SyntheticScan(fields=_base_cartesian_fields(pts))])
+
+    with E57Stream(path, chunk_size=100) as stream:
+        fresh_chunks = [c.xyz.copy() for c in stream.iter_all_chunks(reuse_buffers=False)]
+        reused_chunks: list[np.ndarray] = []
+        backing_ptrs: set[int] = set()
+        for chunk in stream.iter_all_chunks(reuse_buffers=True):
+            reused_chunks.append(chunk.xyz.copy())
+            backing_ptrs.add(int(chunk.xyz.ctypes.data))
+
+    assert len(reused_chunks) == len(fresh_chunks) == 3
+    assert len(backing_ptrs) == 1
+    for fresh, reused in zip(fresh_chunks, reused_chunks, strict=True):
+        assert np.array_equal(fresh, reused)

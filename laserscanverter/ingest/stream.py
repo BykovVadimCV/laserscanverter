@@ -774,6 +774,32 @@ def inspect_e57(
     return manifest
 
 
+class _ChunkArena:
+    """Chunk-sized buffers recycled across yields; each new chunk overwrites the previous one."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self._arrays: dict[str, np.ndarray] = {}
+
+    def take(self, name: str, rows: int, width: int, dtype: type[np.generic]) -> np.ndarray:
+        if rows > self.capacity:
+            raise ValueError(f"chunk of {rows} rows exceeds arena capacity {self.capacity}")
+        buf = self._arrays.get(name)
+        if buf is None:
+            shape = (self.capacity, width) if width else (self.capacity,)
+            buf = np.empty(shape, dtype=dtype)
+            self._arrays[name] = buf
+        return buf[:rows]
+
+
+def _chunk_buffer(
+    arena: _ChunkArena | None, name: str, rows: int, width: int, dtype: type[np.generic]
+) -> np.ndarray:
+    if arena is not None:
+        return arena.take(name, rows, width, dtype)
+    return np.empty((rows, width) if width else (rows,), dtype=dtype)
+
+
 def _read_station_chunk(
     station: StationRecord,
     station_id: int,
@@ -791,16 +817,21 @@ def _read_station_chunk(
     emit_intensity: bool,
     emit_rgb: bool,
     emit_row_col: bool,
+    arena: _ChunkArena | None,
 ) -> tuple[PointChunk | None, int, dict[str, np.ndarray] | None]:
     first_cols = carry_cols if carry_cols is not None else next(raw_iter, None)
     if first_cols is None:
         return None, 0, None
 
-    xyz_buf = np.empty((chunk_cap, 3), dtype=np.float64)
-    normals_buf = np.empty((chunk_cap, 3), dtype=np.float32) if emit_normals else None
-    intensity_buf = np.empty(chunk_cap, dtype=np.float32) if emit_intensity else None
-    rgb_buf = np.empty((chunk_cap, 3), dtype=np.uint8) if emit_rgb else None
-    row_col_buf = np.empty((chunk_cap, 2), dtype=np.int32) if emit_row_col else None
+    xyz_buf = _chunk_buffer(arena, "xyz", chunk_cap, 3, np.float64)
+    normals_buf = (
+        _chunk_buffer(arena, "normals", chunk_cap, 3, np.float32) if emit_normals else None
+    )
+    intensity_buf = (
+        _chunk_buffer(arena, "intensity", chunk_cap, 0, np.float32) if emit_intensity else None
+    )
+    rgb_buf = _chunk_buffer(arena, "rgb", chunk_cap, 3, np.uint8) if emit_rgb else None
+    row_col_buf = _chunk_buffer(arena, "row_col", chunk_cap, 2, np.int32) if emit_row_col else None
 
     raw_in_chunk = 0
     write_pos = 0
@@ -990,7 +1021,7 @@ def _read_station_chunk(
         )
         return point_chunk, raw_in_chunk, next_carry
 
-    shrink = write_pos < chunk_cap // 4
+    shrink = arena is None and write_pos < chunk_cap // 4
     xyz_chunk = xyz_buf[:write_pos].copy() if shrink else xyz_buf[:write_pos]
     normals_chunk = (
         (normals_buf[:write_pos].copy() if shrink else normals_buf[:write_pos])
@@ -1067,16 +1098,16 @@ class E57Stream:
     def close(self) -> None:
         self._paged.close()
 
-    def iter_station_chunks(
+    def _iter_station_chunks_impl(
         self,
         station_id: int,
         *,
-        need_normals: bool = False,
-        need_intensity: bool = False,
-        need_rgb: bool = False,
-        need_row_col: bool = False,
+        need_normals: bool,
+        need_intensity: bool,
+        need_rgb: bool,
+        need_row_col: bool,
+        arena: _ChunkArena | None,
     ) -> Iterator[PointChunk]:
-        """Yield normalized PointChunk batches in shifted world metres (float64) for one scan."""
         if station_id < 0 or station_id >= len(self.manifest.stations):
             raise IndexError(
                 f"station_id {station_id} out of range (0..{len(self.manifest.stations) - 1})"
@@ -1159,6 +1190,7 @@ class E57Stream:
                 emit_intensity=emit_intensity,
                 emit_rgb=emit_rgb,
                 emit_row_col=emit_row_col,
+                arena=arena,
             )
             if point_chunk is None:
                 break
@@ -1167,6 +1199,31 @@ class E57Stream:
             del point_chunk
             chunk_idx += 1
 
+    def iter_station_chunks(
+        self,
+        station_id: int,
+        *,
+        need_normals: bool = False,
+        need_intensity: bool = False,
+        need_rgb: bool = False,
+        need_row_col: bool = False,
+        reuse_buffers: bool = False,
+    ) -> Iterator[PointChunk]:
+        """Yield normalized PointChunk batches in shifted world metres (float64) for one scan."""
+        arena: _ChunkArena | None = None
+        if reuse_buffers and 0 <= station_id < len(self.manifest.stations):
+            cap = min(self.chunk_size, self.manifest.stations[station_id].point_count)
+            if cap > 0:
+                arena = _ChunkArena(cap)
+        yield from self._iter_station_chunks_impl(
+            station_id,
+            need_normals=need_normals,
+            need_intensity=need_intensity,
+            need_rgb=need_rgb,
+            need_row_col=need_row_col,
+            arena=arena,
+        )
+
     def iter_all_chunks(
         self,
         *,
@@ -1174,15 +1231,23 @@ class E57Stream:
         need_intensity: bool = False,
         need_rgb: bool = False,
         need_row_col: bool = False,
+        reuse_buffers: bool = False,
     ) -> Iterator[PointChunk]:
         """Yield normalized PointChunk batches sequentially across all scans in the E57 file."""
+        arena: _ChunkArena | None = None
+        if reuse_buffers and self.manifest.stations:
+            max_pts = max(station.point_count for station in self.manifest.stations)
+            cap = min(self.chunk_size, max_pts)
+            if cap > 0:
+                arena = _ChunkArena(cap)
         for station in self.manifest.stations:
-            yield from self.iter_station_chunks(
+            yield from self._iter_station_chunks_impl(
                 station.station_id,
                 need_normals=need_normals,
                 need_intensity=need_intensity,
                 need_rgb=need_rgb,
                 need_row_col=need_row_col,
+                arena=arena,
             )
 
     def read_image_bytes(self, image_id: int) -> bytes:
