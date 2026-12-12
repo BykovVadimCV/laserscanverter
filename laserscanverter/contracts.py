@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+import numpy as np
+
+BEV_CHANNELS_8: tuple[str, ...] = (
+    "occ_low",
+    "occ_mid",
+    "occ_high",
+    "floor_vis",
+    "ceil_vis",
+    "density",
+    "vert_frac",
+    "below_floor",
+)
+
+
+class ScanTopology(str, Enum):
+    STRUCTURED_MULTISTATION = "structured_multistation"
+    SINGLE_STRUCTURED_STATION = "single_structured_station"
+    HYBRID_PANORAMAS = "hybrid_panoramas"
+    UNIFIED_WITH_IMAGE_POSES = "hybrid_panoramas"
+    UNIFIED_MERGED = "unified_merged"
+
+    @classmethod
+    def _missing_(cls, raw: object) -> ScanTopology | None:
+        if raw == "unified_with_image_poses":
+            return cls.HYBRID_PANORAMAS
+        return None
+
+
+@dataclass(frozen=True)
+class IngestWarning:
+    code: str
+    station_id: int | None
+    message: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "code": self.code,
+            "station_id": self.station_id,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class CoordinateFrameSpec:
+    """World coordinate origin shift in metres (Z up) applied at ingest."""
+
+    local_origin_shift: tuple[float, float, float]
+    crs_wkt: str | None = None
+    units: str = "meter"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "local_origin_shift": list(self.local_origin_shift),
+            "crs_wkt": self.crs_wkt,
+            "units": self.units,
+        }
+
+
+@dataclass(frozen=True)
+class FileProvenance:
+    vendor: str
+    software_version: str | None
+    sensor_model: str | None
+    e57_version: tuple[int, int]
+    extensions: dict[str, str]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "vendor": self.vendor,
+            "software_version": self.software_version,
+            "sensor_model": self.sensor_model,
+            "e57_version": list(self.e57_version),
+            "extensions": dict(self.extensions),
+        }
+
+
+@dataclass(frozen=True, eq=False)
+class StationRecord:
+    """Normalized E57 Data3D station metadata; pose arrays are float64 in shifted world metres."""
+
+    station_id: int
+    guid: str | None
+    name: str | None
+    point_count: int
+    R_world: np.ndarray
+    t_world: np.ndarray
+    optical_origin: np.ndarray | None
+    tilt_deg: float
+    angular_step_rad: tuple[float, float] | None
+    angular_step_source: str | None
+    coord_encoding: str
+    has_normals: bool
+    normals_semantic: str
+    has_intensity: bool
+    intensity_limits: tuple[float, float] | None
+    has_rgb: bool
+    color_limits: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None
+    has_row_col: bool
+    grid_shape: tuple[int, int] | None
+    header_bounds_local: tuple[float, float, float, float, float, float] | None
+
+    def __post_init__(self) -> None:
+        self.R_world.flags.writeable = False
+        self.t_world.flags.writeable = False
+        if self.optical_origin is not None:
+            self.optical_origin.flags.writeable = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "station_id": self.station_id,
+            "guid": self.guid,
+            "name": self.name,
+            "point_count": self.point_count,
+            "R_world": self.R_world.tolist(),
+            "t_world": self.t_world.tolist(),
+            "optical_origin": None if self.optical_origin is None else self.optical_origin.tolist(),
+            "tilt_deg": self.tilt_deg,
+            "angular_step_rad": (
+                None if self.angular_step_rad is None else list(self.angular_step_rad)
+            ),
+            "angular_step_source": self.angular_step_source,
+            "coord_encoding": self.coord_encoding,
+            "has_normals": self.has_normals,
+            "normals_semantic": self.normals_semantic,
+            "has_intensity": self.has_intensity,
+            "intensity_limits": (
+                None if self.intensity_limits is None else list(self.intensity_limits)
+            ),
+            "has_rgb": self.has_rgb,
+            "color_limits": (
+                None
+                if self.color_limits is None
+                else [list(bounds) for bounds in self.color_limits]
+            ),
+            "has_row_col": self.has_row_col,
+            "grid_shape": None if self.grid_shape is None else list(self.grid_shape),
+            "header_bounds_local": (
+                None if self.header_bounds_local is None else list(self.header_bounds_local)
+            ),
+        }
+
+
+@dataclass(frozen=True, eq=False)
+class PanoramaRecord:
+    """Lazy index entry for an E57 images2D frame; pose is float64 in shifted world metres."""
+
+    image_id: int
+    guid: str | None
+    station_id: int | None
+    associated_data3d_guid: str | None
+    cubemap_group_id: int | None
+    representation: str
+    image_format: str
+    width: int
+    height: int
+    R_world: np.ndarray | None
+    t_world: np.ndarray | None
+    intrinsics: dict[str, float]
+    blob_physical_offset: int
+    blob_byte_length: int
+    mask_physical_offset: int | None = None
+    mask_byte_length: int | None = None
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.R_world is not None:
+            self.R_world.flags.writeable = False
+        if self.t_world is not None:
+            self.t_world.flags.writeable = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "image_id": self.image_id,
+            "guid": self.guid,
+            "name": self.name,
+            "station_id": self.station_id,
+            "associated_data3d_guid": self.associated_data3d_guid,
+            "cubemap_group_id": self.cubemap_group_id,
+            "representation": self.representation,
+            "image_format": self.image_format,
+            "width": self.width,
+            "height": self.height,
+            "R_world": None if self.R_world is None else self.R_world.tolist(),
+            "t_world": None if self.t_world is None else self.t_world.tolist(),
+            "intrinsics": dict(self.intrinsics),
+            "blob_physical_offset": self.blob_physical_offset,
+            "blob_byte_length": self.blob_byte_length,
+            "mask_physical_offset": self.mask_physical_offset,
+            "mask_byte_length": self.mask_byte_length,
+        }
+
+
+@dataclass(frozen=True)
+class IngestManifest:
+    """Header-only E57 ingest manifest; camera_origins returns float64 (K, 3) shifted metres."""
+
+    path: str
+    file_size_bytes: int
+    scan_topology: ScanTopology
+    provenance: FileProvenance
+    coord_frame: CoordinateFrameSpec
+    total_points: int
+    stations: tuple[StationRecord, ...]
+    panoramas: tuple[PanoramaRecord, ...]
+    warnings: tuple[IngestWarning, ...]
+    camera_station_centers: tuple[tuple[float, float, float], ...] = ()
+    schema_version: str = "1.0"
+
+    @property
+    def camera_origins(self) -> np.ndarray:
+        origins = np.asarray(self.camera_station_centers, dtype=np.float64).reshape(-1, 3)
+        origins.flags.writeable = False
+        return origins
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "path": self.path,
+            "file_size_bytes": self.file_size_bytes,
+            "scan_topology": self.scan_topology.value,
+            "provenance": self.provenance.to_dict(),
+            "coord_frame": self.coord_frame.to_dict(),
+            "total_points": self.total_points,
+            "stations": [station.to_dict() for station in self.stations],
+            "panoramas": [pano.to_dict() for pano in self.panoramas],
+            "camera_station_centers": [list(center) for center in self.camera_station_centers],
+            "warnings": [warning.to_dict() for warning in self.warnings],
+        }
+
+
+@dataclass(frozen=True, eq=False)
+class PointChunk:
+    """Streamed valid points in shifted world metres (Z up); shapes (N, 3)/(N,)/(N, 2) or empty."""
+
+    station_id: int
+    chunk_index: int
+    xyz: np.ndarray
+    normals: np.ndarray | None = None
+    intensity: np.ndarray | None = None
+    rgb: np.ndarray | None = None
+    row_col: np.ndarray | None = None
+    dropped_invalid: int = 0
