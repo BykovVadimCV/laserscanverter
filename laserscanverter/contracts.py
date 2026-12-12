@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, IntFlag
+from typing import Literal
 
 import numpy as np
 
@@ -611,3 +612,186 @@ class PanoramaOpeningPrior:
     confidence: float
     supporting_image_ids: tuple[int, ...]
     sidecar_model: str
+
+
+ThicknessSource = Literal[
+    "twin_face_measured",
+    "reveal_estimated",
+    "perimeter_consensus",
+    "prior_default",
+]
+ConnectionEnd = Literal["ATSTART", "ATEND", "ATPATH"]
+JunctionKind = Literal["L", "T", "X"]
+OpeningKind = Literal["door", "window", "full_opening"]
+OpeningSource = Literal[
+    "density_drop",
+    "jamb_recess",
+    "jamb_recess+pano",
+    "pano_prior_only",
+    "semantic_heights_fallback",
+]
+
+
+@dataclass(frozen=True)
+class WallFaceCandidate:
+    """Single 3D planar wall face extracted by semantic-gated HYSAC + Huber IRLS."""
+
+    face_id: int
+    p1_xy: tuple[float, float]
+    p2_xy: tuple[float, float]
+    normal_xy: tuple[float, float]
+    z_min_m: float
+    z_max_m: float
+    inlier_voxel_count: int
+    fit_rmse_m: float
+    tile_support_frac: float
+    gate_mode: Literal["per_station_max_ratio", "adaptive_relative"]
+    semantic_wall_prob: float
+    paired_face_id: int | None
+
+    def __post_init__(self) -> None:
+        if self.z_max_m < self.z_min_m:
+            raise ValueError(
+                f"WallFaceCandidate {self.face_id}: z_max_m={self.z_max_m} < z_min_m={self.z_min_m}"
+            )
+        norm = float(np.hypot(self.normal_xy[0], self.normal_xy[1]))
+        if not np.isfinite(norm) or abs(norm - 1.0) > 1e-2:
+            raise ValueError(
+                f"WallFaceCandidate {self.face_id} normal_xy must be unit length, got norm={norm}"
+            )
+
+
+@dataclass(frozen=True)
+class WallSegment:
+    """Parametric straight or curved (R >= 2 m) wall axis aligned with Archicad 28 IFC4."""
+
+    wall_id: int
+    p1_xy: tuple[float, float]
+    p2_xy: tuple[float, float]
+    thickness_m: float
+    thickness_source: ThicknessSource
+    z_bottom_m: float
+    z_top_m: float
+    is_external: bool
+    left_face_offset_m: float
+    right_face_offset_m: float
+    arc_center_xy: tuple[float, float] | None
+    arc_radius_m: float | None
+    arc_ccw: bool | None
+    source_face_ids: tuple[int, ...]
+    tile_support_frac: float
+    fit_rmse_m: float
+    mean_entropy: float
+
+    def __post_init__(self) -> None:
+        if self.thickness_m <= 0.0:
+            raise ValueError(
+                f"WallSegment {self.wall_id} thickness_m must be > 0, got {self.thickness_m}"
+            )
+        if self.z_top_m <= self.z_bottom_m:
+            raise ValueError(
+                f"WallSegment {self.wall_id} z_top_m={self.z_top_m} <= z_bottom_m={self.z_bottom_m}"
+            )
+        if self.arc_radius_m is not None and self.arc_radius_m < 2.0:
+            raise ValueError(
+                f"WallSegment {self.wall_id} arc_radius_m must be >= 2.0 m, got {self.arc_radius_m}"
+            )
+
+
+@dataclass(frozen=True)
+class WallJunction:
+    """Topological wall-axis meeting mapped directly to IFC4 IfcRelConnectsPathElements."""
+
+    junction_id: int
+    wall_a_id: int
+    end_a: ConnectionEnd
+    wall_b_id: int
+    end_b: ConnectionEnd
+    kind: JunctionKind
+    xy_m: tuple[float, float]
+    angle_deg: float
+    priority_a: int
+    priority_b: int
+
+
+@dataclass(frozen=True)
+class OpeningElement:
+    """Hosted rectangular void / door / window anchored in host WallSegment (u, z) frame."""
+
+    opening_id: int
+    host_wall_id: int
+    kind: OpeningKind
+    u_start_m: float
+    u_end_m: float
+    z_sill_m: float
+    z_head_m: float
+    confidence: float
+    source: OpeningSource
+    panorama_image_ids: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if self.u_end_m <= self.u_start_m:
+            raise ValueError(
+                f"OpeningElement {self.opening_id}: u_end_m={self.u_end_m} <= {self.u_start_m}"
+            )
+        if self.z_head_m <= self.z_sill_m:
+            raise ValueError(
+                f"OpeningElement {self.opening_id}: z_head_m={self.z_head_m} <= {self.z_sill_m}"
+            )
+
+
+@dataclass(frozen=True, eq=False)
+class RoomPolygon:
+    """Watertight interior room polygon mapped directly to IFC4 IfcSpace (Archicad Zone)."""
+
+    room_id: int
+    name: str
+    exterior_xy: np.ndarray
+    holes_xy: tuple[np.ndarray, ...]
+    area_m2: float
+    perimeter_m: float
+    z_floor_m: float
+    z_ceil_m: float
+    bounding_wall_ids: tuple[int, ...]
+    seeded_by_cameras: bool
+    camera_count: int
+    mean_room_prob: float
+
+    def __post_init__(self) -> None:
+        if (
+            self.exterior_xy.ndim != 2
+            or self.exterior_xy.shape[1] != 2
+            or len(self.exterior_xy) < 3
+        ):
+            raise ValueError(
+                f"RoomPolygon {self.room_id} exterior_xy must be (N>=3, 2), "
+                f"got {self.exterior_xy.shape}"
+            )
+        self.exterior_xy.flags.writeable = False
+        for hole in self.holes_xy:
+            if hole.ndim != 2 or hole.shape[1] != 2 or len(hole) < 3:
+                raise ValueError(
+                    f"RoomPolygon {self.room_id} hole must be (M>=3, 2), got {hole.shape}"
+                )
+            hole.flags.writeable = False
+
+
+@dataclass(frozen=True)
+class WallTopologyGraph:
+    """Complete immutable Tier 4 output handed to Tier 5 (IFC4 Archicad export & QA)."""
+
+    schema_version: str
+    level_id: int
+    label: str
+    local_origin_shift: tuple[float, float, float]
+    walls: tuple[WallSegment, ...]
+    junctions: tuple[WallJunction, ...]
+    openings: tuple[OpeningElement, ...]
+    rooms: tuple[RoomPolygon, ...]
+    face_candidates: tuple[WallFaceCandidate, ...]
+    milp_status: int
+    milp_mip_gap: float
+    milp_cell_count: int
+    milp_solve_s: float
+    median_wall_rmse_m: float
+    warnings: tuple[str, ...]
