@@ -1,0 +1,921 @@
+from __future__ import annotations
+
+import json
+import logging
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from laserscanverter.contracts import (
+    IFCValidationResult,
+    IngestManifest,
+    ParametricBIMArtifact,
+    WallSegment,
+    WallTopologyGraph,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+WALL_QA_KEYS: tuple[str, ...] = (
+    "WallID",
+    "ThicknessSource",
+    "FitRMSE_mm",
+    "TileSupportFrac",
+    "MeanEntropy",
+    "IsExternal",
+    "IsCurved",
+)
+OPENING_QA_KEYS: tuple[str, ...] = (
+    "OpeningID",
+    "HostWallID",
+    "OpeningSource",
+    "Confidence",
+    "PanoramaCount",
+)
+WALL_AXIS_TOL_M: float = 0.001
+SPACE_AREA_REL_TOL: float = 0.01
+
+
+def _import_ifcopenshell_audit() -> tuple[Any, Any, Any, Any, Any, Any]:
+    try:
+        import ifcopenshell
+        import ifcopenshell.geom as ifc_geom
+        import ifcopenshell.util.element as util_element
+        import ifcopenshell.util.geolocation as util_geolocation
+        import ifcopenshell.util.placement as util_placement
+        import ifcopenshell.validate as ifc_validate
+    except ImportError as exc:
+        raise ImportError(
+            "ifcopenshell>=0.8.0 is required for IFC4 QA auditing; "
+            "install via 'pip install laserscanverter[export]'"
+        ) from exc
+    return (
+        ifcopenshell,
+        ifc_validate,
+        ifc_geom,
+        util_element,
+        util_placement,
+        util_geolocation,
+    )
+
+
+def _check_brep_and_axis(ifc_model: Any) -> tuple[int, int]:
+    """Return (brep_fallback_count, curved_wall_count_ifc)."""
+    brep_count = 0
+    curved_count = 0
+    forbidden_types = {"Brep", "FacetedBrep", "Tessellation", "Clipping", "CSG"}
+    forbidden_items = {
+        "IfcFacetedBrep",
+        "IfcTriangulatedFaceSet",
+        "IfcPolygonalFaceSet",
+        "IfcBooleanClippingResult",
+    }
+
+    for cls_name in ("IfcWall", "IfcSlab", "IfcSpace"):
+        for product in ifc_model.by_type(cls_name):
+            rep = getattr(product, "Representation", None)
+            if rep is None or not rep.Representations:
+                brep_count += 1
+                continue
+            has_body = False
+            has_axis = False
+            is_curved_wall = False
+            for shape_rep in rep.Representations:
+                ident = getattr(shape_rep, "RepresentationIdentifier", "")
+                rep_type = getattr(shape_rep, "RepresentationType", "")
+                if ident == "Body":
+                    has_body = True
+                    if rep_type != "SweptSolid" or rep_type in forbidden_types:
+                        brep_count += 1
+                    for geom_entity in shape_rep.Items or ():
+                        if geom_entity.is_a() in forbidden_items or not geom_entity.is_a(
+                            "IfcExtrudedAreaSolid"
+                        ):
+                            brep_count += 1
+                elif ident == "Axis" and cls_name == "IfcWall":
+                    has_axis = True
+                    if rep_type != "Curve2D":
+                        brep_count += 1
+                    for geom_entity in shape_rep.Items or ():
+                        if geom_entity.is_a("IfcTrimmedCurve"):
+                            is_curved_wall = True
+                        elif not geom_entity.is_a("IfcPolyline"):
+                            brep_count += 1
+            if not has_body:
+                brep_count += 1
+            if cls_name == "IfcWall":
+                if not has_axis:
+                    brep_count += 1
+                if is_curved_wall:
+                    curved_count += 1
+    return brep_count, curved_count
+
+
+def _check_qa_psets(ifc_model: Any, util_element: Any) -> int:
+    missing = 0
+    for wall_el in ifc_model.by_type("IfcWall"):
+        pset = util_element.get_pset(wall_el, "Pset_LaserScanverterQA")
+        if not _pset_has_valid_keys(pset, WALL_QA_KEYS):
+            missing += 1
+    for cls_name in ("IfcOpeningElement", "IfcDoor", "IfcWindow"):
+        for product in ifc_model.by_type(cls_name):
+            pset = util_element.get_pset(product, "Pset_LaserScanverterQA")
+            if not _pset_has_valid_keys(pset, OPENING_QA_KEYS):
+                missing += 1
+    return missing
+
+
+def _pset_has_valid_keys(pset: dict[str, Any] | None, required_keys: tuple[str, ...]) -> bool:
+    if not pset:
+        return False
+    for key in required_keys:
+        if key not in pset:
+            return False
+        prop = pset[key]
+        if isinstance(prop, float) and not math.isfinite(prop):
+            return False
+    return True
+
+
+def _check_orphan_fillings(ifc_model: Any) -> int:
+    orphans = 0
+    for cls_name in ("IfcDoor", "IfcWindow"):
+        for filling in ifc_model.by_type(cls_name):
+            fills_rels = getattr(filling, "FillsVoids", None) or ()
+            if not fills_rels:
+                orphans += 1
+                continue
+            linked_valid = False
+            for rel in fills_rels:
+                opening = getattr(rel, "RelatingOpeningElement", None)
+                if opening is not None and (getattr(opening, "VoidsElements", None) or ()):
+                    linked_valid = True
+                    break
+            if not linked_valid:
+                orphans += 1
+    return orphans
+
+
+def _count_stair_voids(ifc_model: Any) -> int:
+    count = 0
+    for opening in ifc_model.by_type("IfcOpeningElement"):
+        voids_rels = getattr(opening, "VoidsElements", None) or ()
+        for rel in voids_rels:
+            host = getattr(rel, "RelatingBuildingElement", None)
+            if host is not None and host.is_a("IfcSlab"):
+                name = str(getattr(opening, "Name", "") or "")
+                if name.startswith("StairwellVoid"):
+                    count += 1
+    return count
+
+
+def _eval_wall_axis_world(
+    wall_el: Any,
+    util_placement: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Analytically evaluate a wall's Plan/Axis (start, mid, end) in world metres."""
+    rep = getattr(wall_el, "Representation", None)
+    if rep is None:
+        return None
+    axis_rep = None
+    for shape_rep in rep.Representations or ():
+        if getattr(shape_rep, "RepresentationIdentifier", "") == "Axis":
+            axis_rep = shape_rep
+            break
+    if axis_rep is None or not axis_rep.Items:
+        return None
+    curve = axis_rep.Items[0]
+    mat = np.asarray(util_placement.get_local_placement(wall_el.ObjectPlacement), dtype=np.float64)
+
+    def to_world(local_xy: tuple[float, float]) -> np.ndarray:
+        vec = np.array([local_xy[0], local_xy[1], 0.0, 1.0], dtype=np.float64)
+        return (mat @ vec)[:3]
+
+    if curve.is_a("IfcPolyline"):
+        pts = [pt.Coordinates for pt in curve.Points]
+        if len(pts) < 2:
+            return None
+        p_start = to_world((float(pts[0][0]), float(pts[0][1])))
+        p_end = to_world((float(pts[-1][0]), float(pts[-1][1])))
+        p_mid = 0.5 * (p_start + p_end)
+        return p_start, p_mid, p_end
+
+    if curve.is_a("IfcTrimmedCurve") and curve.BasisCurve.is_a("IfcCircle"):
+        circle = curve.BasisCurve
+        radius = float(circle.Radius)
+        t1 = float(curve.Trim1[0].wrappedValue)
+        t2 = float(curve.Trim2[0].wrappedValue)
+        sense = bool(curve.SenseAgreement)
+        two_pi = 2.0 * math.pi
+        if sense:
+            sweep = (t2 - t1) % two_pi
+            t_mid = t1 + 0.5 * sweep
+        else:
+            sweep = (t1 - t2) % two_pi
+            t_mid = t1 - 0.5 * sweep
+        p_start = to_world((radius * math.cos(t1), radius * math.sin(t1)))
+        p_mid = to_world((radius * math.cos(t_mid), radius * math.sin(t_mid)))
+        p_end = to_world((radius * math.cos(t2), radius * math.sin(t2)))
+        return p_start, p_mid, p_end
+
+    return None
+
+
+def _expected_wall_endpoints_and_mid(
+    wall: WallSegment,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    z_bot = float(wall.z_bottom_m)
+    p1 = np.array([wall.p1_xy[0], wall.p1_xy[1], z_bot], dtype=np.float64)
+    p2 = np.array([wall.p2_xy[0], wall.p2_xy[1], z_bot], dtype=np.float64)
+    if wall.arc_radius_m is None:
+        return p1, 0.5 * (p1 + p2), p2
+    cx, cy = float(wall.arc_center_xy[0]), float(wall.arc_center_xy[1])  # type: ignore[index]
+    radius = float(wall.arc_radius_m)
+    a1 = math.atan2(wall.p1_xy[1] - cy, wall.p1_xy[0] - cx)
+    a2 = math.atan2(wall.p2_xy[1] - cy, wall.p2_xy[0] - cx)
+    two_pi = 2.0 * math.pi
+    if wall.arc_ccw:
+        sweep = (a2 - a1) % two_pi
+        a_mid = a1 + 0.5 * sweep
+    else:
+        sweep = (a1 - a2) % two_pi
+        a_mid = a1 - 0.5 * sweep
+    p_mid = np.array([cx + radius * math.cos(a_mid), cy + radius * math.sin(a_mid), z_bot])
+    return p1, p_mid, p2
+
+
+def _compute_space_floor_area_geom(space_el: Any, ifc_geom: Any) -> float | None:
+    settings = ifc_geom.settings()
+    try:
+        shape = ifc_geom.create_shape(settings, space_el)
+    except RuntimeError:
+        return None
+    verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
+    faces = np.asarray(shape.geometry.faces, dtype=np.int64).reshape(-1, 3)
+    if len(verts) == 0 or len(faces) == 0:
+        return None
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    norms = np.linalg.norm(cross, axis=1)
+    valid = norms > 1e-12
+    if not np.any(valid):
+        return None
+    nz = cross[valid, 2] / norms[valid]
+    # Bottom faces have outward normal pointing down (nz < -0.9)
+    bottom_area = 0.5 * float(np.sum(norms[valid][nz < -0.9]))
+    if bottom_area > 1e-6:
+        return bottom_area
+    top_area = 0.5 * float(np.sum(norms[valid][nz > 0.9]))
+    return top_area if top_area > 1e-6 else None
+
+
+def _run_roundtrip_geometry_audit(
+    ifc_model: Any,
+    graphs: tuple[WallTopologyGraph, ...],
+    ifc_geom: Any,
+    util_element: Any,
+    util_placement: Any,
+) -> tuple[bool, float, float, tuple[str, ...]]:
+    """Verify IFC geometry round-trips cleanly against Tier 4 WallTopologyGraphs."""
+    errors: list[str] = []
+    max_wall_err = 0.0
+    max_space_rel_err = 0.0
+
+    # Map walls by (storey_name, wall_id) and by entity id for junction checks
+    wall_by_key: dict[tuple[str, int], WallSegment] = {}
+    room_by_key: dict[tuple[str, str], float] = {}
+    for graph in graphs:
+        storey_label = graph.label or f"L{graph.level_id + 1}"
+        for wall in graph.walls:
+            wall_by_key[(storey_label, wall.wall_id)] = wall
+        for room in graph.rooms:
+            room_name = room.name or f"Room_{graph.level_id}_{room.room_id}"
+            room_by_key[(storey_label, room_name)] = float(room.area_m2)
+
+    axis_world_by_ifc_id: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    for wall_el in ifc_model.by_type("IfcWall"):
+        pset = util_element.get_pset(wall_el, "Pset_LaserScanverterQA") or {}
+        wall_id = pset.get("WallID")
+        container = util_element.get_container(wall_el)
+        storey_name = str(getattr(container, "Name", "") or "")
+        axis_pts = _eval_wall_axis_world(wall_el, util_placement)
+        if axis_pts is None:
+            errors.append(f"Wall {wall_el.Name}: missing or unreadable Plan/Axis curve")
+            continue
+        axis_world_by_ifc_id[wall_el.id()] = axis_pts
+        if wall_id is None or (storey_name, int(wall_id)) not in wall_by_key:
+            continue
+        expected = wall_by_key[(storey_name, int(wall_id))]
+        exp_p1, exp_mid, exp_p2 = _expected_wall_endpoints_and_mid(expected)
+        got_p1, got_mid, got_p2 = axis_pts
+
+        # Allow p1<->p2 reversal on normalized CW curved walls, while midpoint MUST match
+        err_direct = max(
+            float(np.linalg.norm(got_p1 - exp_p1)),
+            float(np.linalg.norm(got_p2 - exp_p2)),
+            float(np.linalg.norm(got_mid - exp_mid)),
+        )
+        err_flipped = max(
+            float(np.linalg.norm(got_p1 - exp_p2)),
+            float(np.linalg.norm(got_p2 - exp_p1)),
+            float(np.linalg.norm(got_mid - exp_mid)),
+        )
+        wall_err = err_flipped if (expected.arc_ccw is False) else err_direct
+        max_wall_err = max(max_wall_err, wall_err)
+        if wall_err > WALL_AXIS_TOL_M:
+            errors.append(
+                f"Wall {wall_el.Name} axis round-trip error {wall_err * 1000.0:.2f} mm > 1.0 mm"
+            )
+
+    # Verify IfcRelConnectsPathElements ATSTART/ATEND match actual world endpoints
+    for rel in ifc_model.by_type("IfcRelConnectsPathElements"):
+        el_a = rel.RelatingElement
+        el_b = rel.RelatedElement
+        if el_a.id() not in axis_world_by_ifc_id or el_b.id() not in axis_world_by_ifc_id:
+            continue
+        a_start, _, a_end = axis_world_by_ifc_id[el_a.id()]
+        b_start, _, b_end = axis_world_by_ifc_id[el_b.id()]
+        if rel.RelatingConnectionType in ("ATSTART", "ATEND") and rel.RelatedConnectionType in (
+            "ATSTART",
+            "ATEND",
+        ):
+            pt_a = a_start if rel.RelatingConnectionType == "ATSTART" else a_end
+            pt_b = b_start if rel.RelatedConnectionType == "ATSTART" else b_end
+            dist_xy = float(np.hypot(pt_a[0] - pt_b[0], pt_a[1] - pt_b[1]))
+            if dist_xy > 0.05:
+                errors.append(
+                    f"Junction {el_a.Name}({rel.RelatingConnectionType})-"
+                    f"{el_b.Name}({rel.RelatedConnectionType}) endpoint mismatch {dist_xy:.3f} m"
+                )
+
+    # Verify IfcOpeningElement depth > host wall thickness
+    for opening_el in ifc_model.by_type("IfcOpeningElement"):
+        voids_rels = getattr(opening_el, "VoidsElements", None) or ()
+        for rel in voids_rels:
+            host = getattr(rel, "RelatingBuildingElement", None)
+            if host is None or not host.is_a("IfcWall"):
+                continue
+            pset = util_element.get_pset(host, "Pset_LaserScanverterQA") or {}
+            wall_id = pset.get("WallID")
+            container = util_element.get_container(host)
+            storey_name = str(getattr(container, "Name", "") or "")
+            if wall_id is None or (storey_name, int(wall_id)) not in wall_by_key:
+                continue
+            wall_seg = wall_by_key[(storey_name, int(wall_id))]
+            rep = getattr(opening_el, "Representation", None)
+            if rep is None or not rep.Representations:
+                errors.append(f"Opening {opening_el.Name}: missing Body representation")
+                continue
+            solid = rep.Representations[0].Items[0]
+            pts = [pt.Coordinates for pt in solid.SweptArea.OuterCurve.Points]
+            ys = [float(pt[1]) for pt in pts]
+            depth_y = max(ys) - min(ys)
+            if depth_y <= wall_seg.thickness_m + 1e-4:
+                errors.append(
+                    f"Opening {opening_el.Name}: depth {depth_y:.3f} m <= wall thickness "
+                    f"{wall_seg.thickness_m:.3f} m"
+                )
+
+    # Verify IfcSpace triangulated floor area matches RoomPolygon.area_m2 within 1%
+    for space_el in ifc_model.by_type("IfcSpace"):
+        parent = util_element.get_aggregate(space_el)
+        storey_name = str(getattr(parent, "Name", "") or "")
+        room_key = (storey_name, str(space_el.Name or ""))
+        if room_key not in room_by_key:
+            continue
+        expected_area = room_by_key[room_key]
+        if expected_area <= 1e-4:
+            continue
+        got_area = _compute_space_floor_area_geom(space_el, ifc_geom)
+        if got_area is None:
+            errors.append(f"IfcSpace {space_el.Name}: failed to tessellate via ifcopenshell.geom")
+            continue
+        rel_err = abs(got_area - expected_area) / expected_area
+        max_space_rel_err = max(max_space_rel_err, rel_err)
+        if rel_err > SPACE_AREA_REL_TOL:
+            errors.append(
+                f"IfcSpace {space_el.Name}: area {got_area:.3f} m2 vs expected "
+                f"{expected_area:.3f} m2 (rel_err={rel_err:.4f} > 0.01)"
+            )
+
+    return len(errors) == 0, max_wall_err, max_space_rel_err, tuple(errors)
+
+
+def _check_georeferencing(
+    ifc_model: Any,
+    manifest: IngestManifest,
+    util_placement: Any,
+    util_geolocation: Any,
+) -> bool:
+    shift = manifest.coord_frame.local_origin_shift
+    needs_geo = any(abs(float(coord)) > 0.0 for coord in shift)
+
+    # Confirm IfcSite stays at local (0, 0, 0)
+    for site in ifc_model.by_type("IfcSite"):
+        if site.ObjectPlacement is not None:
+            mat = np.asarray(
+                util_placement.get_local_placement(site.ObjectPlacement), dtype=np.float64
+            )
+            if float(np.linalg.norm(mat[:3, 3])) > 1e-6:
+                return False
+
+    if not needs_geo:
+        return True
+
+    map_convs = ifc_model.by_type("IfcMapConversion")
+    if not map_convs:
+        return False
+    conv = map_convs[0]
+    global_mat = util_geolocation.local2global(
+        np.eye(4, dtype=np.float64),
+        float(conv.Eastings),
+        float(conv.Northings),
+        float(conv.OrthogonalHeight),
+        float(conv.XAxisAbscissa or 1.0),
+        float(conv.XAxisOrdinate or 0.0),
+        float(conv.Scale or 1.0),
+    )
+    expected = np.array([float(shift[0]), float(shift[1]), float(shift[2])], dtype=np.float64)
+    return bool(np.max(np.abs(np.asarray(global_mat, dtype=np.float64)[:3, 3] - expected)) <= 1e-6)
+
+
+def audit_ifc_export(
+    ifc_path: Path | str,
+    graphs: tuple[WallTopologyGraph, ...],
+    manifest: IngestManifest,
+    *,
+    stair_voids_by_level: dict[int, tuple[np.ndarray, ...]] | None = None,
+) -> IFCValidationResult:
+    """Validate an exported IFC4 file against EXPRESS rules, Archicad DTV invariants, and Tier 4."""
+    path = Path(ifc_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"IFC file not found: {path}")
+
+    (
+        ifcopenshell,
+        ifc_validate,
+        ifc_geom,
+        util_element,
+        util_placement,
+        util_geolocation,
+    ) = _import_ifcopenshell_audit()
+
+    ifc_model = ifcopenshell.open(str(path))
+    logger = ifc_validate.json_logger()
+    ifc_validate.validate(ifc_model, logger, express_rules=True)
+    express_errors = tuple(
+        json.dumps(stmt, default=str) if isinstance(stmt, dict) else str(stmt)
+        for stmt in logger.statements
+    )
+    schema_valid = len(express_errors) == 0
+
+    brep_fallback_count, curved_wall_count_ifc = _check_brep_and_axis(ifc_model)
+    missing_qa_pset_count = _check_qa_psets(ifc_model, util_element)
+    orphan_filling_count = _check_orphan_fillings(ifc_model)
+    stair_void_count_ifc = _count_stair_voids(ifc_model)
+    georeference_valid = _check_georeferencing(
+        ifc_model, manifest, util_placement, util_geolocation
+    )
+    geom_ok, max_wall_err, max_space_rel_err, geom_errors = _run_roundtrip_geometry_audit(
+        ifc_model, graphs, ifc_geom, util_element, util_placement
+    )
+
+    wall_expected = sum(len(g.walls) for g in graphs)
+    junction_expected = sum(len(g.junctions) for g in graphs)
+    wall_openings_expected = sum(len(g.openings) for g in graphs)
+    door_expected = sum(1 for g in graphs for op in g.openings if op.kind == "door")
+    window_expected = sum(1 for g in graphs for op in g.openings if op.kind == "window")
+    space_expected = sum(len(g.rooms) for g in graphs)
+    expected_stair_voids = (
+        sum(len(voids) for voids in stair_voids_by_level.values())
+        if stair_voids_by_level
+        else stair_void_count_ifc
+    )
+
+    return IFCValidationResult(
+        schema_valid=schema_valid,
+        express_errors=express_errors,
+        wall_count_expected=wall_expected,
+        wall_count_ifc=len(ifc_model.by_type("IfcWall")),
+        curved_wall_count_ifc=curved_wall_count_ifc,
+        junction_count_expected=junction_expected,
+        junction_count_ifc=len(ifc_model.by_type("IfcRelConnectsPathElements")),
+        opening_count_expected=wall_openings_expected + expected_stair_voids,
+        opening_count_ifc=len(ifc_model.by_type("IfcOpeningElement")),
+        door_count_expected=door_expected,
+        door_count_ifc=len(ifc_model.by_type("IfcDoor")),
+        window_count_expected=window_expected,
+        window_count_ifc=len(ifc_model.by_type("IfcWindow")),
+        slab_count_ifc=len(ifc_model.by_type("IfcSlab")),
+        stair_void_count_ifc=stair_void_count_ifc,
+        space_count_expected=space_expected,
+        space_count_ifc=len(ifc_model.by_type("IfcSpace")),
+        brep_fallback_count=brep_fallback_count,
+        missing_qa_pset_count=missing_qa_pset_count,
+        orphan_filling_count=orphan_filling_count,
+        georeference_valid=georeference_valid,
+        geometry_roundtrip_valid=geom_ok,
+        max_wall_axis_err_m=max_wall_err,
+        max_space_area_rel_err=max_space_rel_err,
+        geometry_errors=geom_errors,
+    )
+
+
+def audit_ifc_file_only(ifc_path: Path | str) -> IFCValidationResult:
+    """Run standalone EXPRESS, editability, and QA-pset audit on any .ifc file."""
+    path = Path(ifc_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"IFC file not found: {path}")
+
+    ifcopenshell, ifc_validate, _, util_element, util_placement, _ = _import_ifcopenshell_audit()
+    ifc_model = ifcopenshell.open(str(path))
+    logger = ifc_validate.json_logger()
+    ifc_validate.validate(ifc_model, logger, express_rules=True)
+    express_errors = tuple(
+        json.dumps(stmt, default=str) if isinstance(stmt, dict) else str(stmt)
+        for stmt in logger.statements
+    )
+    brep_fallback_count, curved_wall_count_ifc = _check_brep_and_axis(ifc_model)
+    missing_qa_pset_count = _check_qa_psets(ifc_model, util_element)
+    orphan_filling_count = _check_orphan_fillings(ifc_model)
+    stair_void_count_ifc = _count_stair_voids(ifc_model)
+
+    site_at_origin = True
+    for site in ifc_model.by_type("IfcSite"):
+        if site.ObjectPlacement is not None:
+            mat = np.asarray(
+                util_placement.get_local_placement(site.ObjectPlacement), dtype=np.float64
+            )
+            if float(np.linalg.norm(mat[:3, 3])) > 1e-6:
+                site_at_origin = False
+
+    wall_count = len(ifc_model.by_type("IfcWall"))
+    junction_count = len(ifc_model.by_type("IfcRelConnectsPathElements"))
+    opening_count = len(ifc_model.by_type("IfcOpeningElement"))
+    door_count = len(ifc_model.by_type("IfcDoor"))
+    window_count = len(ifc_model.by_type("IfcWindow"))
+    space_count = len(ifc_model.by_type("IfcSpace"))
+
+    return IFCValidationResult(
+        schema_valid=len(express_errors) == 0,
+        express_errors=express_errors,
+        wall_count_expected=wall_count,
+        wall_count_ifc=wall_count,
+        curved_wall_count_ifc=curved_wall_count_ifc,
+        junction_count_expected=junction_count,
+        junction_count_ifc=junction_count,
+        opening_count_expected=opening_count,
+        opening_count_ifc=opening_count,
+        door_count_expected=door_count,
+        door_count_ifc=door_count,
+        window_count_expected=window_count,
+        window_count_ifc=window_count,
+        slab_count_ifc=len(ifc_model.by_type("IfcSlab")),
+        stair_void_count_ifc=stair_void_count_ifc,
+        space_count_expected=space_count,
+        space_count_ifc=space_count,
+        brep_fallback_count=brep_fallback_count,
+        missing_qa_pset_count=missing_qa_pset_count,
+        orphan_filling_count=orphan_filling_count,
+        georeference_valid=site_at_origin,
+    )
+
+
+def render_level_qa_plot(graph: WallTopologyGraph, out_png_path: Path | str) -> Path:
+    """Render side-by-side ThicknessSource and FitRMSE/Entropy 2D QA plan overlay."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise ImportError(
+            "matplotlib>=3.8 is required for QA plan plots; "
+            "install via 'pip install laserscanverter[qa]'"
+        ) from exc
+
+    out_path = Path(out_png_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    source_colors = {
+        "twin_face_measured": "#1b9e77",
+        "reveal_estimated": "#386cb0",
+        "perimeter_consensus": "#7570b3",
+        "prior_default": "#d95f02",
+    }
+
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(14, 6), dpi=150)
+    ax_a.set_title(f"{graph.label}: ThicknessSource & Rooms")
+    ax_b.set_title(f"{graph.label}: FitRMSE (mm) & Entropy Hotspots")
+
+    for room in graph.rooms:
+        ring = np.vstack([room.exterior_xy, room.exterior_xy[0:1]])
+        ax_a.fill(ring[:, 0], ring[:, 1], color="#e8f1f5", alpha=0.5, edgecolor="none")
+        cx, cy = float(np.mean(room.exterior_xy[:, 0])), float(np.mean(room.exterior_xy[:, 1]))
+        ax_a.text(
+            cx, cy, f"{room.name}\n{room.area_m2:.1f} m2", ha="center", va="center", fontsize=7
+        )
+
+    for wall in graph.walls:
+        xs, ys = _sample_wall_xy(wall)
+        color_a = source_colors.get(wall.thickness_source, "#333333")
+        lw = max(1.5, wall.thickness_m * 10.0)
+        ax_a.plot(xs, ys, color=color_a, linewidth=lw, solid_capstyle="round")
+
+        rmse_mm = wall.fit_rmse_m * 1000.0
+        if rmse_mm > 15.0 or wall.mean_entropy > 0.45:
+            color_b = "#e41a1c"
+        elif rmse_mm > 8.0 or wall.mean_entropy > 0.30:
+            color_b = "#ff7f00"
+        else:
+            color_b = "#2c7fb8"
+        ax_b.plot(xs, ys, color=color_b, linewidth=lw, solid_capstyle="round")
+
+    for ax in (ax_a, ax_b):
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.grid(True, linestyle=":", alpha=0.4)
+        ax.set_xlabel("X (m)")
+        ax.set_ylabel("Y (m)")
+
+    fig.tight_layout()
+    fig.savefig(str(out_path))
+    plt.close(fig)
+    return out_path
+
+
+def _sample_wall_xy(wall: WallSegment) -> tuple[np.ndarray, np.ndarray]:
+    if wall.arc_radius_m is None or wall.arc_center_xy is None:
+        return (
+            np.array([wall.p1_xy[0], wall.p2_xy[0]], dtype=np.float64),
+            np.array([wall.p1_xy[1], wall.p2_xy[1]], dtype=np.float64),
+        )
+    cx, cy = wall.arc_center_xy
+    radius = wall.arc_radius_m
+    a1 = math.atan2(wall.p1_xy[1] - cy, wall.p1_xy[0] - cx)
+    a2 = math.atan2(wall.p2_xy[1] - cy, wall.p2_xy[0] - cx)
+    two_pi = 2.0 * math.pi
+    if wall.arc_ccw:
+        sweep = (a2 - a1) % two_pi
+        angles = np.linspace(a1, a1 + sweep, 24)
+    else:
+        sweep = (a1 - a2) % two_pi
+        angles = np.linspace(a1, a1 - sweep, 24)
+    return cx + radius * np.cos(angles), cy + radius * np.sin(angles)
+
+
+def write_qa_report(
+    graphs: tuple[WallTopologyGraph, ...],
+    validation: IFCValidationResult,
+    ifc_path: Path | str,
+    out_dir: Path | str,
+    *,
+    elapsed_total_s: float,
+    peak_host_ram_mb: float,
+    render_plots: bool = False,
+    peak_python_alloc_mb: float | None = None,
+    peak_process_rss_mb: float = 0.0,
+    peak_gpu_vram_mb: float = 0.0,
+    stage_python_alloc_mb: tuple[tuple[str, float], ...] = (),
+) -> ParametricBIMArtifact:
+    """Write qa_summary.json, QA_REPORT.md, and optional PNG plan overlays."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    py_alloc_mb = float(peak_host_ram_mb if peak_python_alloc_mb is None else peak_python_alloc_mb)
+
+    all_walls = [wall for graph in graphs for wall in graph.walls]
+    all_openings = [opening for graph in graphs for opening in graph.openings]
+    all_rooms = [room for graph in graphs for room in graph.rooms]
+
+    thickness_counts: dict[str, int] = {}
+    for wall in all_walls:
+        thickness_counts[wall.thickness_source] = thickness_counts.get(wall.thickness_source, 0) + 1
+
+    opening_source_counts: dict[str, int] = {}
+    for opening in all_openings:
+        opening_source_counts[opening.source] = opening_source_counts.get(opening.source, 0) + 1
+
+    if all_walls:
+        rmse_arr = np.array([wall.fit_rmse_m for wall in all_walls], dtype=np.float64)
+        support_arr = np.array([wall.tile_support_frac for wall in all_walls], dtype=np.float64)
+        median_rmse_m = float(np.median(rmse_arr))
+        p90_rmse_m = float(np.percentile(rmse_arr, 90.0))
+        max_rmse_m = float(np.max(rmse_arr))
+        median_support = float(np.median(support_arr))
+        min_support = float(np.min(support_arr))
+    else:
+        median_rmse_m = 0.0
+        p90_rmse_m = 0.0
+        max_rmse_m = 0.0
+        median_support = 0.0
+        min_support = 0.0
+
+    prior_default_count = sum(1 for wall in all_walls if wall.thickness_source == "prior_default")
+    high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy > 0.45)
+    total_room_area_m2 = float(sum(room.area_m2 for room in all_rooms))
+
+    plot_paths: list[str] = []
+    if render_plots:
+        for graph in graphs:
+            safe_label = (graph.label or f"L{graph.level_id + 1}").replace(" ", "_")
+            png_path = render_level_qa_plot(graph, out_root / f"qa_plan_{safe_label}.png")
+            plot_paths.append(str(png_path))
+
+    qa_json_path = out_root / "qa_summary.json"
+    summary_payload = {
+        "schema_version": "1.0",
+        "ifc_path": str(ifc_path),
+        "elapsed_total_s": round(float(elapsed_total_s), 3),
+        "peak_host_ram_mb": round(py_alloc_mb, 2),
+        "peak_python_alloc_mb": round(py_alloc_mb, 2),
+        "peak_process_rss_mb": round(float(peak_process_rss_mb), 2),
+        "peak_gpu_vram_mb": round(float(peak_gpu_vram_mb), 2),
+        "stage_python_alloc_mb": {stage: round(mb, 2) for stage, mb in stage_python_alloc_mb},
+        "validation": {
+            "schema_valid": validation.schema_valid,
+            "express_errors": list(validation.express_errors),
+            "wall_count_expected": validation.wall_count_expected,
+            "wall_count_ifc": validation.wall_count_ifc,
+            "curved_wall_count_ifc": validation.curved_wall_count_ifc,
+            "junction_count_expected": validation.junction_count_expected,
+            "junction_count_ifc": validation.junction_count_ifc,
+            "opening_count_expected": validation.opening_count_expected,
+            "opening_count_ifc": validation.opening_count_ifc,
+            "door_count_expected": validation.door_count_expected,
+            "door_count_ifc": validation.door_count_ifc,
+            "window_count_expected": validation.window_count_expected,
+            "window_count_ifc": validation.window_count_ifc,
+            "slab_count_ifc": validation.slab_count_ifc,
+            "stair_void_count_ifc": validation.stair_void_count_ifc,
+            "space_count_expected": validation.space_count_expected,
+            "space_count_ifc": validation.space_count_ifc,
+            "brep_fallback_count": validation.brep_fallback_count,
+            "missing_qa_pset_count": validation.missing_qa_pset_count,
+            "orphan_filling_count": validation.orphan_filling_count,
+            "georeference_valid": validation.georeference_valid,
+            "geometry_roundtrip_valid": validation.geometry_roundtrip_valid,
+            "max_wall_axis_err_m": round(validation.max_wall_axis_err_m, 6),
+            "max_space_area_rel_err": round(validation.max_space_area_rel_err, 6),
+            "geometry_errors": list(validation.geometry_errors),
+        },
+        "walls": {
+            "count": len(all_walls),
+            "by_thickness_source": thickness_counts,
+            "fit_rmse_mm": {
+                "median": round(median_rmse_m * 1000.0, 3),
+                "p90": round(p90_rmse_m * 1000.0, 3),
+                "max": round(max_rmse_m * 1000.0, 3),
+            },
+            "tile_support_frac": {
+                "median": round(median_support, 4),
+                "min": round(min_support, 4),
+            },
+            "high_entropy_count": high_entropy_count,
+        },
+        "openings": {
+            "count": len(all_openings),
+            "by_source": opening_source_counts,
+        },
+        "rooms": {
+            "count": len(all_rooms),
+            "total_area_m2": round(total_room_area_m2, 3),
+            "items": [
+                {
+                    "room_id": room.room_id,
+                    "name": room.name,
+                    "area_m2": round(room.area_m2, 3),
+                    "perimeter_m": round(room.perimeter_m, 3),
+                    "z_floor_m": round(room.z_floor_m, 3),
+                    "z_ceil_m": round(room.z_ceil_m, 3),
+                    "seeded_by_cameras": room.seeded_by_cameras,
+                }
+                for room in all_rooms
+            ],
+        },
+    }
+    qa_json_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+
+    # Markdown report (4 architect tables)
+    md_lines: list[str] = [
+        "# LaserScanverter IFC4 QA Report",
+        "",
+        f"- IFC Path: `{ifc_path}`",
+        f"- Elapsed: `{elapsed_total_s:.2f} s`",
+        f"- Peak Python Alloc (`tracemalloc`): `{py_alloc_mb:.2f} MB`",
+        f"- Peak Process RSS: `{peak_process_rss_mb:.2f} MB`",
+        f"- Peak GPU VRAM: `{peak_gpu_vram_mb:.2f} MB`",
+        "",
+        "## 1. IFC4 Export & Editability Audit",
+        "",
+        "| Check | Value |",
+        "| --- | --- |",
+        f"| schema_valid | {validation.schema_valid} |",
+        f"| brep_fallback_count | {validation.brep_fallback_count} |",
+        f"| missing_qa_pset_count | {validation.missing_qa_pset_count} |",
+        f"| orphan_filling_count | {validation.orphan_filling_count} |",
+        f"| georeference_valid | {validation.georeference_valid} |",
+        f"| geometry_roundtrip_valid | {validation.geometry_roundtrip_valid} |",
+        f"| max_wall_axis_err_mm | {validation.max_wall_axis_err_m * 1000.0:.3f} |",
+        f"| max_space_area_rel_err | {validation.max_space_area_rel_err:.4f} |",
+        f"| walls (ifc / expected) | {validation.wall_count_ifc} / "
+        f"{validation.wall_count_expected} |",
+        f"| curved_walls | {validation.curved_wall_count_ifc} |",
+        f"| junctions (ifc / expected) | {validation.junction_count_ifc} / "
+        f"{validation.junction_count_expected} |",
+        f"| doors (ifc / expected) | {validation.door_count_ifc} / "
+        f"{validation.door_count_expected} |",
+        f"| windows (ifc / expected) | {validation.window_count_ifc} / "
+        f"{validation.window_count_expected} |",
+        f"| slabs / stair_voids | {validation.slab_count_ifc} / "
+        f"{validation.stair_void_count_ifc} |",
+        f"| spaces (ifc / expected) | {validation.space_count_ifc} / "
+        f"{validation.space_count_expected} |",
+        "",
+        "## 2. Wall QA Flags",
+        "",
+        "| Level | WallID | ThicknessSource | FitRMSE_mm | MeanEntropy | TileSupport |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    flagged_walls = 0
+    for graph in graphs:
+        for wall in graph.walls:
+            rmse_mm = wall.fit_rmse_m * 1000.0
+            if (
+                wall.thickness_source == "prior_default"
+                or rmse_mm > 15.0
+                or wall.mean_entropy > 0.45
+            ):
+                flagged_walls += 1
+                md_lines.append(
+                    f"| {graph.label} | {wall.wall_id} | {wall.thickness_source} | "
+                    f"{rmse_mm:.2f} | {wall.mean_entropy:.3f} | {wall.tile_support_frac:.3f} |"
+                )
+    if flagged_walls == 0:
+        md_lines.append("| - | None | - | - | - | - |")
+
+    md_lines.extend(
+        [
+            "",
+            "## 3. Opening QA Flags",
+            "",
+            "| Level | OpeningID | HostWallID | Kind | OpeningSource | Confidence |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    flagged_openings = 0
+    for graph in graphs:
+        for opening in graph.openings:
+            if opening.source in ("pano_prior_only", "semantic_heights_fallback"):
+                flagged_openings += 1
+                md_lines.append(
+                    f"| {graph.label} | {opening.opening_id} | {opening.host_wall_id} | "
+                    f"{opening.kind} | {opening.source} | {opening.confidence:.3f} |"
+                )
+    if flagged_openings == 0:
+        md_lines.append("| - | None | - | - | - | - |")
+
+    md_lines.extend(
+        [
+            "",
+            "## 4. Room Area Schedule",
+            "",
+            "| Level | RoomID | Name | Area (m2) | Perimeter (m) | "
+            "Z Floor (m) | Z Ceil (m) | Camera Seeded |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for graph in graphs:
+        for room in graph.rooms:
+            md_lines.append(
+                f"| {graph.label} | {room.room_id} | {room.name} | {room.area_m2:.2f} | "
+                f"{room.perimeter_m:.2f} | {room.z_floor_m:.3f} | {room.z_ceil_m:.3f} | "
+                f"{room.seeded_by_cameras} |"
+            )
+
+    qa_md_path = out_root / "QA_REPORT.md"
+    qa_md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    return ParametricBIMArtifact(
+        schema_version="1.0",
+        ifc_path=str(ifc_path),
+        qa_json_path=str(qa_json_path),
+        qa_markdown_path=str(qa_md_path),
+        qa_plot_paths=tuple(plot_paths),
+        validation=validation,
+        level_count=len(graphs),
+        total_room_area_m2=total_room_area_m2,
+        wall_prior_default_count=prior_default_count,
+        wall_high_entropy_count=high_entropy_count,
+        median_wall_rmse_m=median_rmse_m,
+        p90_wall_rmse_m=p90_rmse_m,
+        elapsed_total_s=float(elapsed_total_s),
+        peak_host_ram_mb=py_alloc_mb,
+        peak_python_alloc_mb=py_alloc_mb,
+        peak_process_rss_mb=float(peak_process_rss_mb),
+        peak_gpu_vram_mb=float(peak_gpu_vram_mb),
+        stage_python_alloc_mb=stage_python_alloc_mb,
+    )

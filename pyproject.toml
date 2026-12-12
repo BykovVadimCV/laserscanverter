@@ -12,7 +12,20 @@ dependencies = ["numpy>=1.26", "scipy>=1.11"]
 [project.optional-dependencies]
 crc = ["google-crc32c>=1.5"]
 perception = ["torch>=2.2"]
-dev = ["pytest>=8.0", "ruff>=0.4"]
+export = ["ifcopenshell>=0.8.0"]
+qa = ["ifcopenshell>=0.8.0", "matplotlib>=3.8"]
+pano = ["torch>=2.2", "transformers>=4.44"]
+all = [
+    "google-crc32c>=1.5",
+    "torch>=2.2",
+    "ifcopenshell>=0.8.0",
+    "matplotlib>=3.8",
+    "transformers>=4.44",
+]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+laserscanverter = "laserscanverter.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["laserscanverter*"]

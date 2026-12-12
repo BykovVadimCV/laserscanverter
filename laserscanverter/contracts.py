@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, IntFlag
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -795,3 +796,121 @@ class WallTopologyGraph:
     milp_solve_s: float
     median_wall_rmse_m: float
     warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IFCValidationResult:
+    """Automated IFC4 schema, Archicad DTV editability, parity, and round-trip geometry audit."""
+
+    schema_valid: bool
+    express_errors: tuple[str, ...]
+    wall_count_expected: int
+    wall_count_ifc: int
+    curved_wall_count_ifc: int
+    junction_count_expected: int
+    junction_count_ifc: int
+    opening_count_expected: int
+    opening_count_ifc: int
+    door_count_expected: int
+    door_count_ifc: int
+    window_count_expected: int
+    window_count_ifc: int
+    slab_count_ifc: int
+    stair_void_count_ifc: int
+    space_count_expected: int
+    space_count_ifc: int
+    brep_fallback_count: int
+    missing_qa_pset_count: int
+    orphan_filling_count: int
+    georeference_valid: bool
+    geometry_roundtrip_valid: bool = True
+    max_wall_axis_err_m: float = 0.0
+    max_space_area_rel_err: float = 0.0
+    geometry_errors: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        counts = (
+            self.wall_count_expected,
+            self.wall_count_ifc,
+            self.curved_wall_count_ifc,
+            self.junction_count_expected,
+            self.junction_count_ifc,
+            self.opening_count_expected,
+            self.opening_count_ifc,
+            self.door_count_expected,
+            self.door_count_ifc,
+            self.window_count_expected,
+            self.window_count_ifc,
+            self.slab_count_ifc,
+            self.stair_void_count_ifc,
+            self.space_count_expected,
+            self.space_count_ifc,
+            self.brep_fallback_count,
+            self.missing_qa_pset_count,
+            self.orphan_filling_count,
+        )
+        if any(count < 0 for count in counts):
+            raise ValueError(f"IFCValidationResult counts must be >= 0, got {counts}")
+        if self.max_wall_axis_err_m < 0.0 or self.max_space_area_rel_err < 0.0:
+            raise ValueError(
+                "round-trip error metrics must be >= 0.0, "
+                f"got wall={self.max_wall_axis_err_m}, space={self.max_space_area_rel_err}"
+            )
+
+
+@dataclass(frozen=True)
+class ParametricBIMArtifact:
+    """Immutable end-to-end Tier 5 export and QA deliverable summary."""
+
+    schema_version: str
+    ifc_path: str
+    qa_json_path: str
+    qa_markdown_path: str
+    qa_plot_paths: tuple[str, ...]
+    validation: IFCValidationResult
+    level_count: int
+    total_room_area_m2: float
+    wall_prior_default_count: int
+    wall_high_entropy_count: int
+    median_wall_rmse_m: float
+    p90_wall_rmse_m: float
+    elapsed_total_s: float
+    peak_host_ram_mb: float
+    peak_python_alloc_mb: float = 0.0
+    peak_process_rss_mb: float = 0.0
+    peak_gpu_vram_mb: float = 0.0
+    stage_python_alloc_mb: tuple[tuple[str, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.level_count < 1:
+            raise ValueError(f"level_count must be >= 1, got {self.level_count}")
+        if self.total_room_area_m2 < 0.0:
+            raise ValueError(f"total_room_area_m2 must be >= 0.0, got {self.total_room_area_m2}")
+        if self.median_wall_rmse_m < 0.0 or self.p90_wall_rmse_m < 0.0:
+            raise ValueError(
+                f"wall RMSE must be >= 0.0, got median={self.median_wall_rmse_m}, "
+                f"p90={self.p90_wall_rmse_m}"
+            )
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    """Validated runtime configuration passed into pipeline.run_pipeline()."""
+
+    e57_path: Path
+    checkpoint_path: Path
+    out_dir: Path
+    chunk_size: int = 2_000_000
+    verify_crc: Literal["header_xml", "full", "none"] = "header_xml"
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    enable_pano_sidecar: bool = False
+    render_qa_plots: bool = False
+    debug_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.chunk_size < 10_000:
+            raise ValueError(f"chunk_size must be >= 10_000, got {self.chunk_size}")
+        if self.verify_crc not in ("header_xml", "full", "none"):
+            raise ValueError(f"unsupported verify_crc: {self.verify_crc}")
+        if self.device not in ("auto", "cuda", "cpu"):
+            raise ValueError(f"unsupported device: {self.device}")
