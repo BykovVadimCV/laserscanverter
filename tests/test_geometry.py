@@ -27,6 +27,7 @@ from laserscanverter.contracts import (
 )
 from laserscanverter.geometry import (
     CellPlanConfig,
+    DensityGateConfig,
     HysacConfig,
     OpeningConfig,
     StreamingOpeningProfiler,
@@ -34,6 +35,8 @@ from laserscanverter.geometry import (
     WallPlaneSpec,
     align_duplex_perimeter_walls,
     build_exact_2d_arrangement,
+    build_wall_valid_tile_mask,
+    consolidate_wall_centerlines,
     estimate_exterior_reveal_thickness,
     evaluate_adaptive_wall_tiles,
     evaluate_structured_wall_tiles,
@@ -43,6 +46,7 @@ from laserscanverter.geometry import (
     should_snap_faces,
     solve_cellplan_milp,
 )
+from laserscanverter.geometry.cellplan_milp import _extend_segments_to_first_crossing
 from laserscanverter.ingest import E57Stream
 from laserscanverter.perception import infer_bev, load_bev_model, rasterize_level_bev
 from laserscanverter.preprocess import StreamingVoxelCore, isolate_levels, run_reflection_gate
@@ -88,6 +92,7 @@ def _wrap_semantic_bev(
     pixel_m: float = 0.02,
     entropy: np.ndarray | None = None,
     margin: np.ndarray | None = None,
+    seen_mask: np.ndarray | None = None,
 ) -> SemanticBEVBundle:
     prob_norm = prob / np.maximum(prob.sum(axis=0, keepdims=True), 1e-8)
     _, h, w = prob_norm.shape
@@ -100,6 +105,7 @@ def _wrap_semantic_bev(
     mar = (
         margin.astype(np.float32) if margin is not None else np.full((h, w), 0.85, dtype=np.float32)
     )
+    seen = seen_mask.astype(bool) if seen_mask is not None else np.ones((h, w), dtype=bool)
     return SemanticBEVBundle(
         schema_version="1.0",
         level_id=0,
@@ -115,7 +121,7 @@ def _wrap_semantic_bev(
         entropy=ent,
         margin=mar,
         tta_var=np.zeros((h, w), dtype=np.float32),
-        seen_mask=np.ones((h, w), dtype=bool),
+        seen_mask=seen,
         dist_m=None,
         orient_cos2_sin2=None,
         heights_m=None,
@@ -915,6 +921,1428 @@ def test_t4_gt1_synthetic_apartment_viou_and_f1() -> None:
     union = int(np.sum(gt_vox | pred_vox))
     viou = inter / max(union, 1)
     assert viou >= 0.80, f"5 cm vIoU {viou:.3f} < 0.80"
+
+
+def test_t4_u8_valid_tile_mask_excludes_slab_margins_and_openings() -> None:
+    prob, _ = _make_synthetic_bev((-0.5, -0.5), 6.0, 1.0, default_class=2)
+    # Paint a window opening along x in [2.0, 3.2].
+    _paint_bev_rect(prob, (-0.5, -0.5), 2.0, -0.15, 3.2, 0.15, cls_id=4, val=0.88)
+    sem_bev = _wrap_semantic_bev(prob, (-0.5, -0.5))
+
+    hf_h, hf_w = 2, 12
+    zf_grid = np.zeros((hf_h, hf_w), dtype=np.float32)
+    zc_grid = np.full((hf_h, hf_w), 2.8, dtype=np.float32)
+    zc_grid[:, 6:] = 3.5  # Right half (x >= 2.5 m) has higher ceiling.
+    env = _make_envelope(-0.5, -0.5, 5.5, 0.5, z_floor_grid=zf_grid, z_ceil_grid=zc_grid)
+
+    spec = WallPlaneSpec(
+        wall_id=0, p1_xy=(0.0, 0.0), p2_xy=(5.0, 0.0), normal_xy=(0.0, 1.0), band_half_m=0.05
+    )
+    mask = build_wall_valid_tile_mask(spec, 0.0, 100, 80, env, sem_bev, config=DensityGateConfig())
+    assert mask.shape == (100, 80)
+    # Bottom floor margin (0.025 m < 0.15 m) excluded everywhere.
+    assert not np.any(mask[:, 0])
+    # Left half above z = 2.8 - 0.15 = 2.65 m (v >= 56 -> 2.825 m) excluded.
+    assert not np.any(mask[:35, 56:])
+    # Opening columns (x in [2.05, 3.15] -> u in 41..62) excluded.
+    assert not np.any(mask[42:62, :])
+    # Solid columns inside local [0.20, 2.55] are active.
+    assert np.all(mask[10:35, 5:50])
+    assert np.all(mask[70:90, 5:62])
+
+
+def test_t4_u9_tilted_wall_continuity_and_wide_window_bridging() -> None:
+    rng = np.random.default_rng(8)
+    theta = math.radians(5.0)
+    u_vec = np.array([math.cos(theta), math.sin(theta)], dtype=np.float64)
+    n_vec = np.array([-u_vec[1], u_vec[0]], dtype=np.float64)
+
+    us = np.arange(0.05, 5.95, 0.025)
+    zs = np.arange(0.15, 2.65, 0.03)
+    gu, gz = np.meshgrid(us, zs, indexing="ij")
+    u_flat = gu.ravel()
+    z_flat = gz.ravel()
+    # Cut a 2.5 m full-height glazed opening across u in [1.8, 4.3].
+    solid_keep = (u_flat < 1.8) | (u_flat > 4.3)
+    u_kept = u_flat[solid_keep]
+    z_kept = z_flat[solid_keep]
+    xy = u_kept[:, None] * u_vec[None, :] + rng.normal(0.0, 0.002, (len(u_kept), 2))
+    pts = np.column_stack((xy, z_kept))
+    normals = np.tile([n_vec[0], n_vec[1], 0.0], (len(pts), 1))
+
+    prob, _ = _make_synthetic_bev((-0.5, -0.5), 7.5, 2.0, default_class=1)
+    # Paint narrow wall & window strips along the 5-degree tilted wall axis.
+    for uk in np.linspace(0.0, 6.0, 300):
+        c_xy = uk * u_vec
+        cls = 4 if 1.75 <= uk <= 4.35 else 2
+        _paint_bev_rect(
+            prob,
+            (-0.5, -0.5),
+            float(c_xy[0]) - 0.08,
+            float(c_xy[1]) - 0.08,
+            float(c_xy[0]) + 0.08,
+            float(c_xy[1]) + 0.08,
+            cls_id=cls,
+            val=0.90,
+        )
+    sem_bev = _wrap_semantic_bev(prob, (-0.5, -0.5))
+    env = _make_envelope(-0.5, -0.5, 7.0, 1.5, z_floor=0.0, z_ceil=2.8)
+    vf = _make_voxel_field(pts, normals)
+
+    faces = extract_hysac_wall_faces(vf, sem_bev, env)
+    assert len(faces) == 1
+    span = math.hypot(faces[0].p2_xy[0] - faces[0].p1_xy[0], faces[0].p2_xy[1] - faces[0].p1_xy[1])
+    assert span >= 5.7
+
+
+def test_t4_u10_consolidate_one_to_many_twin_absorption_no_slivers() -> None:
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 8.0, 3.0, default_class=1)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    f0 = WallFaceCandidate(
+        0,
+        (0.0, 0.0),
+        (6.0, 0.0),
+        (0.0, -1.0),
+        0.0,
+        2.8,
+        400,
+        0.004,
+        0.90,
+        "adaptive_relative",
+        0.90,
+        1,
+    )
+    f1 = WallFaceCandidate(
+        1,
+        (0.0, 0.12),
+        (2.7, 0.12),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        180,
+        0.005,
+        0.85,
+        "adaptive_relative",
+        0.90,
+        0,
+    )
+    f2 = WallFaceCandidate(
+        2,
+        (3.0, 0.12),
+        (6.0, 0.12),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        190,
+        0.005,
+        0.85,
+        "adaptive_relative",
+        0.90,
+        None,
+    )
+    # Near-duplicate parallel fragment that would create a wall-core sliver if kept separate.
+    f3 = WallFaceCandidate(
+        3,
+        (0.5, 0.10),
+        (3.2, 0.10),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        60,
+        0.009,
+        0.35,
+        "adaptive_relative",
+        0.85,
+        None,
+    )
+
+    centerlines = consolidate_wall_centerlines((f0, f1, f2, f3), None, sem_bev)
+    assert len(centerlines) == 1
+    cl = centerlines[0]
+    assert cl.thickness_source == "twin_face_measured"
+    assert abs(cl.thickness_m - 0.12) <= 0.01
+    span = math.hypot(cl.p2_xy[0] - cl.p1_xy[0], cl.p2_xy[1] - cl.p1_xy[1])
+    assert span >= 5.9
+    assert {0, 1, 2}.issubset(set(cl.source_face_ids))
+
+
+def test_t4_u11_edge_costs_outer_clamp_and_unified_soft_anchor() -> None:
+    prob, (h, w) = _make_synthetic_bev((-2.0, -2.0), 8.0, 8.0, default_class=0)
+    seen = np.zeros((h, w), dtype=bool)
+    # Mark strictly interior room [0, 4] x [0, 4] (+ 20 cm wall collar) as seen.
+    j0 = int((-0.2 - (-2.0)) / 0.02)
+    j1 = int((4.15 - (-2.0)) / 0.02)
+    i0 = h - int((4.15 - (-2.0)) / 0.02)
+    i1 = h - int((-0.2 - (-2.0)) / 0.02)
+    seen[i0:i1, j0:j1] = True
+
+    _paint_bev_rect(prob, (-2.0, -2.0), 0.1, 0.1, 3.9, 3.9, cls_id=1, val=0.88)
+    # Perimeter walls (bottom y=0 is 38 cm exterior; left/right are solid walls).
+    _paint_bev_rect(prob, (-2.0, -2.0), -0.05, -0.06, 4.05, 0.06, cls_id=2, val=0.88)
+    _paint_bev_rect(prob, (-2.0, -2.0), -0.06, -0.05, 0.06, 4.05, cls_id=2, val=0.88)
+    _paint_bev_rect(prob, (-2.0, -2.0), 3.94, -0.05, 4.06, 4.05, cls_id=2, val=0.88)
+    _paint_bev_rect(prob, (-2.0, -2.0), -0.05, 3.94, 2.02, 4.06, cls_id=2, val=0.88)
+    # Top-right bay [2.0, 4.0] at y=4.0 is an open doorway/window with zero HYSAC support.
+    _paint_bev_rect(prob, (-2.0, -2.0), 2.02, 3.92, 3.98, 4.08, cls_id=3, val=0.65)
+    # Cluttered middle partition x=2.0 and interior class-6 cabinet line at x=1.0.
+    _paint_bev_rect(prob, (-2.0, -2.0), 1.94, 0.05, 2.06, 3.95, cls_id=2, val=0.65)
+    _paint_bev_rect(prob, (-2.0, -2.0), 0.94, 0.10, 1.06, 3.90, cls_id=6, val=0.88)
+
+    sem_bev = _wrap_semantic_bev(prob, (-2.0, -2.0), seen_mask=seen)
+    # Empty camera_origins_xy simulates a unified_merged scan requiring soft anchors + outer clamp.
+    env_unified = _make_envelope(-2.0, -2.0, 6.0, 6.0, camera_origins_xy=np.empty((0, 2)))
+
+    # Bottom exterior face at y=0.0 shifts behind inner face to centerline y=-0.175.
+    faces = (
+        WallFaceCandidate(
+            0,
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.85,
+            "adaptive_relative",
+            0.85,
+            None,
+        ),
+        WallFaceCandidate(
+            1,
+            (0.0, 4.0),
+            (2.0, 4.0),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            200,
+            0.005,
+            0.85,
+            "adaptive_relative",
+            0.85,
+            None,
+        ),
+        WallFaceCandidate(
+            2,
+            (0.0, 0.0),
+            (0.0, 4.0),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.85,
+            "adaptive_relative",
+            0.85,
+            3,
+        ),
+        WallFaceCandidate(
+            3,
+            (-0.16, 0.0),
+            (-0.16, 4.0),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.85,
+            "adaptive_relative",
+            0.85,
+            2,
+        ),
+        WallFaceCandidate(
+            4,
+            (4.0, 0.0),
+            (4.0, 4.0),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.85,
+            "adaptive_relative",
+            0.85,
+            5,
+        ),
+        WallFaceCandidate(
+            5,
+            (4.16, 0.0),
+            (4.16, 4.0),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.85,
+            "adaptive_relative",
+            0.85,
+            4,
+        ),
+        # Cluttered interior partition (moderate p_wall=0.65, low HYSAC=0.30).
+        WallFaceCandidate(
+            6,
+            (1.94, 0.0),
+            (1.94, 4.0),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            120,
+            0.010,
+            0.30,
+            "adaptive_relative",
+            0.65,
+            7,
+        ),
+        WallFaceCandidate(
+            7,
+            (2.06, 0.0),
+            (2.06, 4.0),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            120,
+            0.010,
+            0.25,
+            "adaptive_relative",
+            0.65,
+            6,
+        ),
+        # Flush cabinet line at x=1.0 (inside prob[6], low prob[2]).
+        WallFaceCandidate(
+            8,
+            (0.95, 0.0),
+            (0.95, 4.0),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            100,
+            0.010,
+            0.30,
+            "adaptive_relative",
+            0.45,
+            9,
+        ),
+        WallFaceCandidate(
+            9,
+            (1.05, 0.0),
+            (1.05, 4.0),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            100,
+            0.010,
+            0.30,
+            "adaptive_relative",
+            0.45,
+            8,
+        ),
+        # Outer unseen bbox stub enclosure extending over seen=False zone (x in [4.08, 5.5]).
+        WallFaceCandidate(
+            10,
+            (5.5, -0.2),
+            (5.5, 4.2),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            80,
+            0.01,
+            0.80,
+            "adaptive_relative",
+            0.85,
+            11,
+        ),
+        WallFaceCandidate(
+            11,
+            (5.64, -0.2),
+            (5.64, 4.2),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            80,
+            0.01,
+            0.80,
+            "adaptive_relative",
+            0.85,
+            10,
+        ),
+        WallFaceCandidate(
+            12,
+            (4.0, -0.175),
+            (5.6, -0.175),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            80,
+            0.01,
+            0.80,
+            "adaptive_relative",
+            0.85,
+            13,
+        ),
+        WallFaceCandidate(
+            13,
+            (4.0, -0.32),
+            (5.6, -0.32),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            80,
+            0.01,
+            0.80,
+            "adaptive_relative",
+            0.85,
+            12,
+        ),
+    )
+
+    diag: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    graph = solve_cellplan_milp(
+        faces, (), sem_bev, env_unified, config=CellPlanConfig(), edge_diagnostics=diag
+    )
+    assert graph.milp_status == 0
+    assert len(graph.rooms) == 2
+    assert 17.5 <= sum(r.area_m2 for r in graph.rooms) <= 19.0
+
+    def _diag_cost(tx: float, ty: float, tol_x: float = 0.15, tol_y: float = 0.15) -> float:
+        matches = [
+            cost
+            for p0, p1, cost in diag
+            if abs(0.5 * (p0[0] + p1[0]) - tx) < tol_x and abs(0.5 * (p0[1] + p1[1]) - ty) < tol_y
+        ]
+        assert matches, f"missing diagnostic edge near ({tx}, {ty})"
+        return float(matches[0])
+
+    # Partition x=2.0, 35 cm wall y=-0.175, and zero-HYSAC doorway all get c_edge < 0.
+    assert _diag_cost(2.0, 2.0) < 0.0
+    assert _diag_cost(0.5, -0.175, tol_x=0.30, tol_y=0.05) < 0.0
+    assert _diag_cost(3.0, 4.175, tol_x=0.30, tol_y=0.05) < 0.0
+    # Cabinet line x=1.0 gets positive cost and stays OFF.
+    assert _diag_cost(1.0, 2.0, tol_x=0.05, tol_y=0.50) > 0.0
+    assert not any(
+        abs(0.5 * (w.p1_xy[0] + w.p2_xy[0]) - 1.0) < 0.15 and abs(w.p1_xy[0] - w.p2_xy[0]) < 0.1
+        for w in graph.walls
+    )
+
+
+def test_t4_u12_extend_segments_to_first_crossing_and_bridging() -> None:
+    prob, _ = _make_synthetic_bev((-1.0, -3.0), 8.0, 8.0, default_class=1)
+    # 3.0 m wide glazed opening between x=1.0 and x=4.0 at y=4.0.
+    _paint_bev_rect(prob, (-1.0, -3.0), 1.0, 3.90, 4.0, 4.10, cls_id=4, val=0.88)
+    # Furniture prob[6] filling a 1.5 m collinear gap at y=-2.0.
+    _paint_bev_rect(prob, (-1.0, -3.0), 1.0, -2.10, 2.5, -1.90, cls_id=6, val=0.88)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -3.0))
+    env = _make_envelope(-1.0, -3.0, 7.0, 5.0)
+    cfg = CellPlanConfig()
+
+    segs = (
+        ((0.0, 0.0), (3.5, 0.0)),  # L-corner missing 0.5 m to x=4.0
+        ((4.0, 0.4), (4.0, 3.6)),  # vertical wall meeting both y=0 and y=4
+        ((0.0, 4.0), (1.0, 4.0)),  # left of 3.0 m glazed opening
+        ((4.0, 4.0), (5.0, 4.0)),  # right of 3.0 m glazed opening
+        ((0.0, -2.0), (1.0, -2.0)),  # collinear 1.5 m gap left
+        ((2.5, -2.0), (4.0, -2.0)),  # collinear 1.5 m gap right
+    )
+    ext = _extend_segments_to_first_crossing(
+        segs,
+        [0.15] * len(segs),
+        [None] * len(segs),
+        sem_bev,
+        env,
+        cfg,
+    )
+    # Seg 0 stopped cleanly near crossing x=4.0 (not extending blindly by 0.80 m to 4.30 m).
+    assert 3.98 <= ext[0][1][0] <= 4.05
+    # Seg 2 bridged the 3.0 m glazed opening to reach x=4.0.
+    assert ext[2][1][0] >= 3.85
+    # Seg 4 bridged the 1.5 m collinear gap across class-6 occlusion to reach x=2.5.
+    assert ext[4][1][0] >= 2.45
+
+
+def test_t4_u13_reveal_rejects_crosswall_and_caps_thickness() -> None:
+    from laserscanverter.geometry.hysac_fit import HysacConfig
+
+    prob_cw, _ = _make_synthetic_bev((-1.0, -1.5), 6.0, 4.0, default_class=1)
+    _paint_bev_rect(prob_cw, (-1.0, -1.5), 1.0, -0.1, 2.5, 0.1, cls_id=4, val=0.90)
+    sem_bev = _wrap_semantic_bev(prob_cw, (-1.0, -1.5))
+
+    gy_rev, gz_rev = np.meshgrid(np.linspace(-0.40, -0.05, 12), np.linspace(0.8, 2.0, 10))
+    jamb_l = np.column_stack((np.full(gy_rev.size, 1.0), gy_rev.ravel(), gz_rev.ravel()))
+    jamb_r = np.column_stack((np.full(gy_rev.size, 2.5), gy_rev.ravel(), gz_rev.ravel()))
+    # Cross-wall continuing deeper than reveal_max_depth_m (-0.80..-0.47 m) at the same jamb u.
+    gy_deep, gz_deep = np.meshgrid(np.linspace(-0.80, -0.47, 14), np.linspace(0.5, 2.2, 12))
+    deep_cw = np.column_stack((np.full(gy_deep.size, 1.0), gy_deep.ravel(), gz_deep.ravel()))
+
+    pts_cw = np.vstack((jamb_l, jamb_r, deep_cw))
+    norms_cw = np.vstack(
+        (
+            np.tile([1.0, 0.0, 0.0], (len(jamb_l), 1)),
+            np.tile([-1.0, 0.0, 0.0], (len(jamb_r), 1)),
+            np.tile([1.0, 0.0, 0.0], (len(deep_cw), 1)),
+        )
+    )
+    face = WallFaceCandidate(
+        0,
+        (0.0, 0.0),
+        (4.0, 0.0),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        400,
+        0.005,
+        0.90,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    assert (
+        estimate_exterior_reveal_thickness(
+            face, _make_voxel_field(pts_cw, norms_cw), sem_bev, config=HysacConfig()
+        )
+        is None
+    )
+
+    # Without deep cross-wall continuation, 0.43 m jamb caps at reveal_max_thickness_m.
+    gy_tall, gz_tall = np.meshgrid(np.linspace(-0.44, -0.05, 14), np.linspace(0.8, 2.0, 12))
+    tall_l = np.column_stack((np.full(gy_tall.size, 1.0), gy_tall.ravel(), gz_tall.ravel()))
+    tall_r = np.column_stack((np.full(gy_tall.size, 2.5), gy_tall.ravel(), gz_tall.ravel()))
+    pts_ok = np.vstack((tall_l, tall_r))
+    norms_ok = np.vstack(
+        (
+            np.tile([1.0, 0.0, 0.0], (len(tall_l), 1)),
+            np.tile([-1.0, 0.0, 0.0], (len(tall_r), 1)),
+        )
+    )
+    est = estimate_exterior_reveal_thickness(
+        face, _make_voxel_field(pts_ok, norms_ok), sem_bev, config=HysacConfig()
+    )
+    assert est is not None
+    assert est[1] == "reveal_estimated"
+    assert est[0] <= HysacConfig().reveal_max_thickness_m + 1e-6
+
+
+def test_t4_u14_consolidate_interior_thickness_union_and_kink_preservation() -> None:
+    prob, _ = _make_synthetic_bev((-1.0, -1.5), 10.0, 8.0, default_class=1)
+    # Outside strip below y=-0.05 for exterior perimeter wall reveal estimation.
+    _paint_bev_rect(prob, (-1.0, -1.5), -0.9, -1.4, 8.9, -0.05, cls_id=0, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.5), 1.0, -0.1, 2.2, 0.1, cls_id=4, val=0.90)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.5))
+
+    gy_r, gz_r = np.meshgrid(np.linspace(-0.34, -0.05, 12), np.linspace(0.8, 2.0, 10))
+    jamb_l = np.column_stack((np.full(gy_r.size, 1.0), gy_r.ravel(), gz_r.ravel()))
+    jamb_r = np.column_stack((np.full(gy_r.size, 2.2), gy_r.ravel(), gz_r.ravel()))
+    vf_rev = _make_voxel_field(
+        np.vstack((jamb_l, jamb_r)),
+        np.vstack(
+            (
+                np.tile([1.0, 0.0, 0.0], (len(jamb_l), 1)),
+                np.tile([-1.0, 0.0, 0.0], (len(jamb_r), 1)),
+            )
+        ),
+    )
+
+    ext_face = WallFaceCandidate(
+        0,
+        (0.0, 0.0),
+        (6.0, 0.0),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        500,
+        0.004,
+        0.92,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    # Unpaired interior partition face at x=3.0 (normal +X, scanned room behind at x=2.70).
+    int_face = WallFaceCandidate(
+        1,
+        (3.0, 0.5),
+        (3.0, 5.5),
+        (1.0, 0.0),
+        0.0,
+        2.8,
+        400,
+        0.004,
+        0.88,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    # Two collinear doorway fragments at y=4.0 with 0.9 m doorway gap -> merged & union-extended.
+    frag_a = WallFaceCandidate(
+        2,
+        (0.0, 4.0),
+        (1.5, 4.0),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        200,
+        0.004,
+        0.90,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    frag_b = WallFaceCandidate(
+        3,
+        (2.4, 4.0),
+        (4.0, 4.0),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        200,
+        0.004,
+        0.90,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    # 3.0 deg kink non-overlapping pair along y=2.0 -> must stay 2 separate centerlines.
+    kink_a = WallFaceCandidate(
+        4,
+        (0.0, 2.0),
+        (2.0, 2.0),
+        (0.0, 1.0),
+        0.0,
+        2.8,
+        200,
+        0.004,
+        0.90,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    rad3 = math.radians(3.0)
+    kink_b = WallFaceCandidate(
+        5,
+        (2.4, 2.0),
+        (2.4 + 2.0 * math.cos(rad3), 2.0 + 2.0 * math.sin(rad3)),
+        (-math.sin(rad3), math.cos(rad3)),
+        0.0,
+        2.8,
+        200,
+        0.004,
+        0.90,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+
+    cls = consolidate_wall_centerlines(
+        (ext_face, int_face, frag_a, frag_b, kink_a, kink_b),
+        vf_rev,
+        sem_bev,
+        default_interior_thickness_m=0.12,
+    )
+    by_fid = {fid: cl for cl in cls for fid in cl.source_face_ids}
+    assert by_fid[0].thickness_source == "reveal_estimated"
+    assert abs(by_fid[1].thickness_m - 0.12) <= 1e-6
+    assert by_fid[2] is by_fid[3]
+    y4_span = math.hypot(
+        by_fid[2].p2_xy[0] - by_fid[2].p1_xy[0], by_fid[2].p2_xy[1] - by_fid[2].p1_xy[1]
+    )
+    assert y4_span >= 3.95
+    assert by_fid[4] is not by_fid[5]
+
+
+def test_t4_u15_cellplan_drops_floating_edges_bridges_rail_and_step_jog() -> None:
+    from laserscanverter.geometry.cellplan_milp import CellPlanConfig, _append_step_jog_connectors
+
+    # 1) Floating spur stays OFF via y_e <= x_cl + x_cr while 4.6 m rail gap bridges & closes.
+    prob, _ = _make_synthetic_bev((-2.0, -2.0), 12.0, 8.0, default_class=0)
+    _paint_bev_rect(prob, (-2.0, -2.0), 0.12, 0.12, 7.88, 3.88, cls_id=1, val=0.92)
+    _paint_bev_rect(prob, (-2.0, -2.0), -0.06, -0.06, 8.06, 0.06, cls_id=2, val=0.90)
+    _paint_bev_rect(prob, (-2.0, -2.0), -0.06, 3.94, 1.56, 4.06, cls_id=2, val=0.90)
+    _paint_bev_rect(prob, (-2.0, -2.0), 6.14, 3.94, 8.06, 4.06, cls_id=2, val=0.90)
+    _paint_bev_rect(prob, (-2.0, -2.0), -0.06, 0.0, 0.06, 4.0, cls_id=2, val=0.90)
+    _paint_bev_rect(prob, (-2.0, -2.0), 7.94, 0.0, 8.06, 4.0, cls_id=2, val=0.90)
+    # Floating structure completely outside room in y in [-1.5, -0.8].
+    _paint_bev_rect(prob, (-2.0, -2.0), 2.0, -1.3, 5.0, -1.1, cls_id=2, val=0.95)
+    sem_bev = _wrap_semantic_bev(prob, (-2.0, -2.0))
+    env = _make_envelope(-2.0, -2.0, 10.0, 6.0)
+
+    faces = (
+        WallFaceCandidate(
+            0,
+            (0.0, 0.0),
+            (8.0, 0.0),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            400,
+            0.005,
+            0.90,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            1,
+            (0.0, 4.0),
+            (1.5, 4.0),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            120,
+            0.005,
+            0.90,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            2,
+            (6.2, 4.0),
+            (8.0, 4.0),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            120,
+            0.005,
+            0.90,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            3,
+            (0.0, 0.0),
+            (0.0, 4.0),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.90,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            4,
+            (8.0, 0.0),
+            (8.0, 4.0),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.90,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            5,
+            (2.0, -1.2),
+            (5.0, -1.2),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            250,
+            0.005,
+            0.90,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+    )
+    graph = solve_cellplan_milp(faces, (), sem_bev, env, config=CellPlanConfig())
+    assert graph.milp_status == 0
+    assert len(graph.rooms) == 1
+    assert 25.0 <= graph.rooms[0].area_m2 <= 38.0
+    assert all(0.5 * (w.p1_xy[1] + w.p2_xy[1]) >= -0.30 for w in graph.walls)
+
+    # 2) _append_step_jog_connectors adds 0.02 m overshoot connector and deduplicates within 0.15 m.
+    segs_jog = [((0.0, 0.0), (2.0, 0.0)), ((2.15, 0.35), (4.0, 0.35))]
+    ext_jog, conns = _append_step_jog_connectors(
+        segs_jog, [0.15, 0.15], [None, None], CellPlanConfig()
+    )
+    assert len(conns) == 1
+    assert len(ext_jog) == 3
+    c_p1, c_p2 = ext_jog[2]
+    expected_d = math.hypot(2.15 - 2.0, 0.35 - 0.0)
+    assert abs(math.hypot(c_p2[0] - c_p1[0], c_p2[1] - c_p1[1]) - (expected_d + 0.04)) <= 1e-6
+
+
+def test_t4_u16_openings_uz_room_heights_strip_sem_and_ext_phys_window() -> None:
+    from laserscanverter.geometry.openings_uz import OpeningConfig
+
+    rng = np.random.default_rng(88)
+    wall = WallSegment(
+        wall_id=0,
+        p1_xy=(0.0, 0.0),
+        p2_xy=(5.5, 0.0),
+        thickness_m=0.35,
+        thickness_source="reveal_estimated",
+        z_bottom_m=0.0,
+        z_top_m=2.7,
+        is_external=True,
+        left_face_offset_m=0.175,
+        right_face_offset_m=-0.175,
+        arc_center_xy=None,
+        arc_radius_m=None,
+        arc_ccw=None,
+        source_face_ids=(0,),
+        tile_support_frac=0.90,
+        fit_rmse_m=0.005,
+        mean_entropy=0.10,
+    )
+    # Build an envelope where centerline (y=0) reads elevated 0.65 m concrete window sill,
+    # while interior_hull_mask room side (y >= 0.25) reads true room floor 0.00 m / ceil 2.70 m.
+    env = _make_envelope(-1.0, -1.0, 7.0, 2.5, z_floor=0.0, z_ceil=2.7)
+    hf_h, hf_w = env.z_floor_grid.shape
+    hull_h, hull_w = env.interior_hull_mask.shape
+    hull_mask = np.zeros((hull_h, hull_w), dtype=bool)
+    for r_i in range(hull_h):
+        y_w = env.hull_origin_xy[1] + (r_i + 0.5) * env.hull_cell_m
+        if y_w >= 0.20:
+            hull_mask[r_i, :] = True
+    sill_floor = env.z_floor_grid.copy()
+    for r_i in range(hf_h):
+        y_w = env.hf_origin_xy[1] + (r_i + 0.5) * env.hf_cell_m
+        if abs(y_w) <= 0.22:
+            sill_floor[r_i, :] = 0.65
+    from dataclasses import replace
+
+    env = replace(env, z_floor_grid=sill_floor, interior_hull_mask=hull_mask)
+
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 7.5, 3.5, default_class=2)
+    # W1 in u=[0.5, 1.7] with semantic label shifted 0.14 m inside wall half-band (not on y=0).
+    _paint_bev_rect(prob, (-1.0, -1.0), 0.5, 0.10, 1.7, 0.18, cls_id=4, val=0.88)
+    # W2 in u=[2.3, 3.5] has NO semantic label (sem==wall); G3 in [4.0, 4.9] hits floor.
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    n_pts = 45_000
+    ux = rng.uniform(0.0, 5.5, n_pts)
+    uz = rng.uniform(0.0, 2.7, n_pts)
+    uy = rng.normal(0.16, 0.003, n_pts)
+    w1_void = (ux >= 0.5) & (ux <= 1.7) & (uz >= 0.70) & (uz <= 2.10)
+    w2_void = (ux >= 2.3) & (ux <= 3.5) & (uz >= 0.75) & (uz <= 2.15)
+    g3_void = (ux >= 4.0) & (ux <= 4.9) & (uz <= 2.00)
+    keep = ~(w1_void | w2_void | g3_void)
+    xyz = np.column_stack((ux[keep], uy[keep], uz[keep]))
+
+    cfg = OpeningConfig()
+    profiler = StreamingOpeningProfiler((wall,), env, config=cfg)
+    profiler.accumulate_chunk(PointChunk(station_id=0, chunk_index=0, xyz=xyz))
+    openings = extract_wall_openings(profiler, sem_bev, config=cfg)
+
+    assert len(openings) == 2
+    assert all(op.kind == "window" for op in openings)
+    assert abs(openings[0].u_start_m - 0.50) <= 0.10
+    assert abs(openings[1].u_start_m - 2.30) <= 0.10
+    assert openings[1].confidence >= cfg.ext_window_phys_conf - 1e-6
+
+
+def test_t4_u17_twin_pair_validation_and_multi_depth_interior_probe() -> None:
+    from laserscanverter.geometry.hysac_fit import HysacConfig, _pair_twin_faces
+
+    cfg = HysacConfig()
+
+    # 1a) 0.38 m exterior wall + balcony face with unseen outer side must NOT pair.
+    prob_b, (hb, wb) = _make_synthetic_bev((-1.0, -2.0), 8.0, 5.0, default_class=0)
+    seen_b = np.zeros((hb, wb), dtype=bool)
+    i_lo = hb - int((3.0 - (-2.0)) / 0.02)
+    i_hi = hb - int((-0.10 - (-2.0)) / 0.02)
+    seen_b[i_lo:i_hi, :] = True
+    _paint_bev_rect(prob_b, (-1.0, -2.0), -0.5, 0.05, 6.5, 2.9, cls_id=1, val=0.90)
+    _paint_bev_rect(prob_b, (-1.0, -2.0), -0.5, -0.42, 6.5, 0.04, cls_id=2, val=0.90)
+    sem_balc = _wrap_semantic_bev(prob_b, (-1.0, -2.0), seen_mask=seen_b)
+    raw_balc = [
+        {"p1_xy": (0.0, 0.0), "p2_xy": (4.0, 0.0), "normal_xy": (0.0, 1.0)},
+        {"p1_xy": (0.0, -0.38), "p2_xy": (4.0, -0.38), "normal_xy": (0.0, -1.0)},
+    ]
+    assert _pair_twin_faces(raw_balc, sem_balc, cfg) == {}
+
+    # 1b) 0.30 m hollow niche with room pixels in the middle must NOT pair.
+    prob_n, _ = _make_synthetic_bev((-1.0, -1.0), 8.0, 4.0, default_class=1)
+    sem_niche = _wrap_semantic_bev(prob_n, (-1.0, -1.0))
+    raw_niche = [
+        {"p1_xy": (0.0, 0.0), "p2_xy": (4.0, 0.0), "normal_xy": (0.0, -1.0)},
+        {"p1_xy": (0.0, 0.30), "p2_xy": (4.0, 0.30), "normal_xy": (0.0, 1.0)},
+    ]
+    assert _pair_twin_faces(raw_niche, sem_niche, cfg) == {}
+
+    # 1c) Double-sided 0.32 m interior masonry wall (solid core + rooms outside) MUST pair.
+    prob_m, _ = _make_synthetic_bev((-1.0, -1.5), 8.0, 5.0, default_class=1)
+    _paint_bev_rect(prob_m, (-1.0, -1.5), -0.2, -0.04, 5.2, 0.36, cls_id=2, val=0.90)
+    sem_int = _wrap_semantic_bev(prob_m, (-1.0, -1.5))
+    raw_int = [
+        {"p1_xy": (0.0, 0.0), "p2_xy": (4.0, 0.0), "normal_xy": (0.0, -1.0)},
+        {"p1_xy": (0.0, 0.32), "p2_xy": (4.0, 0.32), "normal_xy": (0.0, 1.0)},
+    ]
+    assert _pair_twin_faces(raw_int, sem_int, cfg) == {0: 1, 1: 0}
+
+    # 2) Thick 0.40 m unpaired interior spine identified via multi-depth probe (0.30, 0.55, 0.80).
+    prob_s, _ = _make_synthetic_bev((-1.0, -1.0), 8.0, 6.0, default_class=1)
+    # Wall masonry spans x in [2.45, 3.05], so -0.30*n hits x=2.70 (wall), -0.80 hits x=2.20 (room).
+    _paint_bev_rect(prob_s, (-1.0, -1.0), 2.45, 0.0, 3.05, 5.0, cls_id=2, val=0.92)
+    sem_spine = _wrap_semantic_bev(prob_s, (-1.0, -1.0))
+    spine_face = WallFaceCandidate(
+        0,
+        (3.0, 0.5),
+        (3.0, 4.5),
+        (1.0, 0.0),
+        0.0,
+        2.8,
+        300,
+        0.004,
+        0.88,
+        "adaptive_relative",
+        0.9,
+        None,
+    )
+    cls_spine = consolidate_wall_centerlines(
+        (spine_face,), None, sem_spine, config=cfg, default_interior_thickness_m=0.12
+    )
+    assert len(cls_spine) == 1
+    assert abs(cls_spine[0].thickness_m - 0.12) <= 1e-6
+
+
+def test_t4_u18_ceil_rescue_admits_structural_wall_rejects_low_counter() -> None:
+    from laserscanverter.geometry.hysac_fit import HysacConfig
+
+    rng = np.random.default_rng(109)
+    env = _make_envelope(-1.0, -1.0, 9.0, 5.0, z_floor=0.0, z_ceil=2.8)
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 10.0, 6.0, default_class=6)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    # Full-height floor-to-ceiling partition at y=1.0 (0.05..2.75 m) mislabeled class 6.
+    xs_w = np.arange(0.2, 3.2, 0.04)
+    zs_w = np.arange(0.05, 2.75, 0.04)
+    gx_w, gz_w = np.meshgrid(xs_w, zs_w, indexing="ij")
+    wall_pts = np.column_stack((gx_w.ravel(), rng.normal(1.0, 0.003, gx_w.size), gz_w.ravel()))
+    # 1.4 m tall counter at y=3.0 (0.05..1.40 m) also labeled class 6 -> must be rejected.
+    xs_c = np.arange(0.2, 3.2, 0.04)
+    zs_c = np.arange(0.05, 1.40, 0.04)
+    gx_c, gz_c = np.meshgrid(xs_c, zs_c, indexing="ij")
+    ctr_pts = np.column_stack((gx_c.ravel(), rng.normal(3.0, 0.003, gx_c.size), gz_c.ravel()))
+
+    all_pts = np.vstack((wall_pts, ctr_pts))
+    all_n = np.tile([0.0, 1.0, 0.0], (len(all_pts), 1))
+    vf = _make_voxel_field(all_pts, all_n)
+    faces = extract_hysac_wall_faces(vf, sem_bev, env, config=HysacConfig())
+
+    assert len(faces) == 1
+    assert abs(0.5 * (faces[0].p1_xy[1] + faces[0].p2_xy[1]) - 1.0) <= 0.05
+
+
+def test_t4_u19_parallel_rail_guard_suppresses_sliver_extension() -> None:
+    from laserscanverter.geometry.cellplan_milp import (
+        CellPlanConfig,
+        _extend_segments_to_first_crossing,
+    )
+
+    prob, (h, w) = _make_synthetic_bev((-1.0, -1.0), 8.0, 8.0, default_class=0)
+    seen = np.zeros((h, w), dtype=bool)
+    i_lo = h - int((6.0 - (-1.0)) / 0.02)
+    i_hi = h - int((0.1 - (-1.0)) / 0.02)
+    j_lo = int((0.4 - (-1.0)) / 0.02)
+    j_hi = int((5.0 - (-1.0)) / 0.02)
+    seen[i_lo:i_hi, j_lo:j_hi] = True
+    _paint_bev_rect(prob, (-1.0, -1.0), 0.45, 0.2, 4.9, 5.9, cls_id=1, val=0.92)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0), seen_mask=seen)
+    env = _make_envelope(-1.0, -1.0, 7.0, 7.0)
+
+    # Seg 0 stops at y=1.5 along x=0.0; main hall wall Seg 1 runs parallel at x=0.26 up to y=5.5.
+    segs = (
+        ((0.0, 0.5), (0.0, 1.5)),
+        ((0.26, 0.5), (0.26, 5.5)),
+    )
+    ext = _extend_segments_to_first_crossing(
+        segs, [0.25, 0.25], [None, None], sem_bev, env, CellPlanConfig()
+    )
+    assert ext[0][1][1] <= 1.55
+
+
+def test_t4_u20_openings_uz_external_recessed_window_sem_wall() -> None:
+    from laserscanverter.geometry.openings_uz import OpeningConfig
+
+    rng = np.random.default_rng(111)
+    wall = WallSegment(
+        wall_id=0,
+        p1_xy=(0.0, 0.0),
+        p2_xy=(4.0, 0.0),
+        thickness_m=0.30,
+        thickness_source="reveal_estimated",
+        z_bottom_m=0.0,
+        z_top_m=2.7,
+        is_external=True,
+        left_face_offset_m=0.15,
+        right_face_offset_m=-0.15,
+        arc_center_xy=None,
+        arc_radius_m=None,
+        arc_ccw=None,
+        source_face_ids=(0,),
+        tile_support_frac=0.90,
+        fit_rmse_m=0.005,
+        mean_entropy=0.10,
+    )
+    env = _make_envelope(-1.0, -1.0, 6.0, 3.0, z_floor=0.0, z_ceil=2.7)
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 7.0, 4.0, default_class=2)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    n_pts = 40_000
+    ux = rng.uniform(0.0, 4.0, n_pts)
+    uz = rng.uniform(0.0, 2.7, n_pts)
+    uy = rng.normal(0.12, 0.003, n_pts)
+    # Window in u=[1.2, 2.6], z=[0.85, 2.15] has dense glass points recessed 0.15 m behind d_face.
+    win_pane = (ux >= 1.2) & (ux <= 2.6) & (uz >= 0.85) & (uz <= 2.15)
+    uy[win_pane] = rng.normal(-0.03, 0.003, int(win_pane.sum()))
+    xyz = np.column_stack((ux, uy, uz))
+
+    cfg = OpeningConfig()
+    profiler = StreamingOpeningProfiler((wall,), env, config=cfg)
+    profiler.accumulate_chunk(PointChunk(station_id=0, chunk_index=0, xyz=xyz))
+    openings = extract_wall_openings(profiler, sem_bev, config=cfg)
+
+    assert len(openings) == 1
+    assert openings[0].kind == "window"
+    assert abs(openings[0].u_start_m - 1.20) <= 0.10
+    assert abs(openings[0].u_end_m - 2.60) <= 0.10
+
+
+def test_t4_u21_floating_window_pane_and_unseen_exterior_twin_rejected() -> None:
+    from laserscanverter.geometry.hysac_fit import _pair_twin_faces
+
+    rng = np.random.default_rng(112)
+    env = _make_envelope(-1.0, -1.0, 6.0, 5.0, z_floor=0.0, z_ceil=2.8)
+    prob, (hb, wb) = _make_synthetic_bev((-1.0, -1.0), 7.0, 6.0, default_class=1)
+    _paint_bev_rect(prob, (-1.0, -1.0), 0.3, -0.1, 3.7, 0.1, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 0.3, 1.9, 3.7, 2.1, cls_id=2, val=0.90)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    # Full-height solid wall at y=0.0 vs floating glazing plane at y=2.0 (z in [0.75, 2.20]).
+    xs = np.arange(0.5, 3.5, 0.04)
+    zs_wall = np.arange(0.05, 2.75, 0.04)
+    gx_w, gz_w = np.meshgrid(xs, zs_wall, indexing="ij")
+    pts_wall = np.column_stack((gx_w.ravel(), rng.normal(0.0, 0.002, gx_w.size), gz_w.ravel()))
+
+    zs_pane = np.arange(0.75, 2.20, 0.04)
+    gx_p, gz_p = np.meshgrid(xs, zs_pane, indexing="ij")
+    pts_pane = np.column_stack((gx_p.ravel(), rng.normal(2.0, 0.002, gx_p.size), gz_p.ravel()))
+
+    pts_all = np.vstack((pts_wall, pts_pane))
+    normals_all = np.tile([0.0, 1.0, 0.0], (len(pts_all), 1))
+    faces = extract_hysac_wall_faces(
+        _make_voxel_field(pts_all, normals_all), sem_bev, env, config=HysacConfig()
+    )
+    assert len(faces) == 1
+    assert abs(0.5 * (faces[0].p1_xy[1] + faces[0].p2_xy[1])) <= 0.05
+
+    # Two 0.07 m faces with unseen exterior (y <= -0.10) must NOT pair; scanned both sides pairs.
+    seen_ext = np.zeros((hb, wb), dtype=bool)
+    i_cut = hb - int((-0.08 - (-1.0)) / 0.02)
+    seen_ext[:i_cut, :] = True
+    sem_unseen_ext = _wrap_semantic_bev(prob, (-1.0, -1.0), seen_mask=seen_ext)
+    raw_thin = [
+        {"p1_xy": (0.5, 0.0), "p2_xy": (3.5, 0.0), "normal_xy": (0.0, 1.0)},
+        {"p1_xy": (0.5, -0.07), "p2_xy": (3.5, -0.07), "normal_xy": (0.0, -1.0)},
+    ]
+    assert _pair_twin_faces(raw_thin, sem_unseen_ext, HysacConfig()) == {}
+
+    prob_gt, _ = _make_synthetic_bev((-1.0, -1.0), 7.0, 6.0, default_class=0)
+    _paint_bev_rect(prob_gt, (-1.0, -1.0), 0.3, 0.1, 3.7, 3.5, cls_id=1, val=0.92)
+    sem_seen_both = _wrap_semantic_bev(prob_gt, (-1.0, -1.0))
+    raw_paired = [
+        {"p1_xy": (0.5, 0.0), "p2_xy": (3.5, 0.0), "normal_xy": (0.0, 1.0)},
+        {"p1_xy": (0.5, -0.14), "p2_xy": (3.5, -0.14), "normal_xy": (0.0, -1.0)},
+    ]
+    assert _pair_twin_faces(raw_paired, sem_seen_both, HysacConfig()) == {0: 1, 1: 0}
+
+
+def test_t4_u22_sliver_cleanup_sill_guard_and_bounding_wall_id_remap() -> None:
+    from dataclasses import replace
+
+    from laserscanverter.geometry.cellplan_milp import (
+        _cleanup_sliver_components,
+        _split_wall_at_height_steps,
+    )
+
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 9.0, 8.0, default_class=0)
+    # Main room [0, 6] x [0, 4] and closed <0.95 m^2 pocket [5.5, 6.0] x [0.0, 1.3].
+    _paint_bev_rect(prob, (-1.0, -1.0), -0.1, -0.1, 6.0, 4.1, cls_id=1, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 5.45, -0.1, 6.05, 1.35, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), -0.06, -0.06, 6.06, 0.06, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), -0.06, 3.94, 6.06, 4.06, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), -0.06, 0.0, 0.06, 4.0, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 5.94, 0.0, 6.06, 4.0, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 5.44, 0.0, 5.56, 1.35, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 5.44, 1.24, 6.06, 1.36, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 2.2, -0.10, 3.0, 0.10, cls_id=4, val=0.90)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    env = _make_envelope(
+        -1.0,
+        -1.0,
+        8.0,
+        7.0,
+        z_floor=0.0,
+        z_ceil=2.8,
+        camera_origins_xy=np.array([[3.0, 2.0]], dtype=np.float64),
+    )
+
+    def _fc(
+        fid: int, p1: tuple[float, float], p2: tuple[float, float], n: tuple[float, float]
+    ) -> WallFaceCandidate:
+        return WallFaceCandidate(
+            fid, p1, p2, n, 0.0, 2.8, 250, 0.005, 0.92, "adaptive_relative", 0.90, None
+        )
+
+    faces = (
+        _fc(0, (0.0, 0.0), (6.0, 0.0), (0.0, 1.0)),
+        _fc(1, (0.0, 0.0), (0.0, 4.0), (1.0, 0.0)),
+        _fc(2, (6.0, 0.0), (6.0, 4.0), (-1.0, 0.0)),
+        _fc(3, (5.5, 0.0), (5.5, 1.3), (-1.0, 0.0)),
+        _fc(4, (5.5, 1.3), (6.0, 1.3), (0.0, 1.0)),
+        _fc(5, (0.0, 4.0), (6.0, 4.0), (0.0, -1.0)),
+    )
+    graph = solve_cellplan_milp(faces, (), sem_bev, env, config=CellPlanConfig(extend_m=0.4))
+    assert graph.milp_status == 0
+    assert len(graph.rooms) == 1
+    assert all(rm.area_m2 >= 0.95 for rm in graph.rooms)
+    valid_wids = {w.wall_id for w in graph.walls}
+    for rm in graph.rooms:
+        assert len(rm.bounding_wall_ids) > 0
+        assert set(rm.bounding_wall_ids).issubset(valid_wids)
+
+    # Open <0.95 m^2 alcove merges across low-cov doorway while closed <0.95 m^2 core drops.
+    segs_arr = [
+        ((0.0, 0.0), (6.0, 0.0)),
+        ((0.0, 0.0), (0.0, 4.0)),
+        ((6.0, 0.0), (6.0, 4.0)),
+        ((0.0, 4.0), (6.0, 4.0)),
+        ((1.0, 4.0), (1.0, 4.7)),
+        ((2.2, 4.0), (2.2, 4.7)),
+        ((1.0, 4.7), (2.2, 4.7)),
+        ((5.5, 0.0), (5.5, 1.2)),
+        ((5.5, 1.2), (6.0, 1.2)),
+    ]
+    arr = build_exact_2d_arrangement(segs_arr, extend_m=0.0)
+    cells_on = np.ones(len(arr.cells), dtype=bool)
+    edges_on = np.zeros(len(arr.edges), dtype=bool)
+    edge_cov = np.zeros(len(arr.edges), dtype=np.float64)
+    for edge in arr.edges:
+        in_l = edge.cell_left >= 0
+        in_r = edge.cell_right >= 0
+        mx = 0.5 * (edge.p0_xy[0] + edge.p1_xy[0])
+        my = 0.5 * (edge.p0_xy[1] + edge.p1_xy[1])
+        is_doorway = abs(my - 4.0) < 0.05 and 1.0 < mx < 2.2
+        is_core_div = (abs(mx - 5.5) < 0.05 and my < 1.2) or (abs(my - 1.2) < 0.05 and mx > 5.5)
+        if in_l != in_r or is_doorway or is_core_div:
+            edges_on[edge.edge_id] = True
+            edge_cov[edge.edge_id] = 0.0 if is_doorway else 0.90
+    cleaned_cells, cleaned_edges = _cleanup_sliver_components(
+        arr, cells_on, edges_on, edge_cov, env, CellPlanConfig()
+    )
+    door_eids = [
+        e.edge_id
+        for e in arr.edges
+        if abs(0.5 * (e.p0_xy[1] + e.p1_xy[1]) - 4.0) < 0.05
+        and 1.0 < 0.5 * (e.p0_xy[0] + e.p1_xy[0]) < 2.2
+    ]
+    assert door_eids and all(not bool(cleaned_edges[eid]) for eid in door_eids)
+    core_cids = [c.cell_id for c in arr.cells if c.centroid_xy[0] > 5.5 and c.centroid_xy[1] < 1.2]
+    assert core_cids and all(not bool(cleaned_cells[cid]) for cid in core_cids)
+
+    # Opening-column sill guard prevents window sill elevation from splitting a straight wall.
+    zf_sill = env.z_floor_grid.copy()
+    sill_wall = WallSegment(
+        0,
+        (0.0, 0.0),
+        (6.0, 0.0),
+        0.20,
+        "reveal_estimated",
+        0.0,
+        2.8,
+        True,
+        0.10,
+        -0.10,
+        None,
+        None,
+        None,
+        (0,),
+        0.9,
+        0.005,
+        0.1,
+    )
+    for r_i in range(zf_sill.shape[0]):
+        y_w = env.hf_origin_xy[1] + (r_i + 0.5) * env.hf_cell_m
+        if abs(y_w) <= 0.60:
+            for c_i in range(zf_sill.shape[1]):
+                x_w = env.hf_origin_xy[0] + (c_i + 0.5) * env.hf_cell_m
+                if 2.2 <= x_w <= 3.0:
+                    zf_sill[r_i, c_i] = 0.65
+    env_sill = replace(env, z_floor_grid=zf_sill)
+    pieces = _split_wall_at_height_steps(sill_wall, env_sill, sem_bev, CellPlanConfig())
+    assert len(pieces) == 1
+
+
+def test_t4_u23_openings_uz_exterior_glass_not_fg_and_z_max_clamped() -> None:
+    from dataclasses import replace
+
+    rng = np.random.default_rng(113)
+    env_base = _make_envelope(-1.0, -1.0, 7.0, 3.0, z_floor=0.0, z_ceil=2.7)
+    hh, hw = env_base.interior_hull_mask.shape
+    hull_in = np.zeros((hh, hw), dtype=bool)
+    for r_i in range(hh):
+        y_w = env_base.hull_origin_xy[1] + (r_i + 0.5) * env_base.hull_cell_m
+        if y_w >= 0.15:
+            hull_in[r_i, :] = True
+    env = replace(env_base, interior_hull_mask=hull_in, z_bounds_m=(-0.20, 2.85))
+
+    # Wall has z_top_m exceeding z_bounds_m[1] to verify profiler clamps above z_max_m.
+    wall = WallSegment(
+        0,
+        (0.0, 0.0),
+        (5.5, 0.0),
+        0.30,
+        "reveal_estimated",
+        0.0,
+        4.10,
+        True,
+        0.15,
+        -0.15,
+        None,
+        None,
+        None,
+        (0,),
+        0.90,
+        0.005,
+        0.10,
+    )
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 7.5, 4.0, default_class=2)
+    _paint_bev_rect(prob, (-1.0, -1.0), 1.0, -0.15, 2.2, 0.15, cls_id=4, val=0.90)
+    _paint_bev_rect(prob, (-1.0, -1.0), 3.3, -0.15, 4.3, 0.15, cls_id=6, val=0.92)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    n_pts = 45_000
+    ux = rng.uniform(0.0, 5.5, n_pts)
+    uz = rng.uniform(0.0, 2.75, n_pts)
+    uy = rng.normal(0.0, 0.003, n_pts)
+    win_void = (ux >= 1.0) & (ux <= 2.2) & (uz >= 0.90) & (uz <= 2.15)
+    rad_void = (ux >= 3.3) & (ux <= 4.3) & (uz >= 0.05) & (uz <= 1.10)
+    pts_wall = np.column_stack(
+        (ux[~(win_void | rad_void)], uy[~(win_void | rad_void)], uz[~(win_void | rad_void)])
+    )
+    # Exterior glass mullions outside hull at y=-0.35 m behind window must NOT become fg_occ.
+    ext_glass = np.column_stack(
+        (
+            rng.uniform(1.05, 2.15, 1_800),
+            rng.normal(-0.35, 0.003, 1_800),
+            rng.uniform(0.95, 2.10, 1_800),
+        )
+    )
+    # Interior radiator inside hull at y=+0.35 m in front of [3.3, 4.3] MUST suppress false opening.
+    int_rad = np.column_stack(
+        (
+            rng.uniform(3.32, 4.28, 2_500),
+            rng.normal(0.35, 0.003, 2_500),
+            rng.uniform(0.10, 1.05, 2_500),
+        )
+    )
+
+    profiler = StreamingOpeningProfiler((wall,), env, config=OpeningConfig())
+    profiler.accumulate_chunk(
+        PointChunk(station_id=0, chunk_index=0, xyz=np.vstack((pts_wall, ext_glass, int_rad)))
+    )
+    openings = extract_wall_openings(profiler, sem_bev, config=OpeningConfig())
+    assert len(openings) == 1
+    assert openings[0].kind == "window"
+    assert abs(openings[0].u_start_m - 1.00) <= 0.12
+    assert openings[0].z_head_m <= 2.85 + 1e-6
+
+
+def test_t4_u24_room_side_floating_pane_rejected_even_over_sill_cells() -> None:
+    from dataclasses import replace
+
+    rng = np.random.default_rng(114)
+    env_base = _make_envelope(-1.0, -1.0, 6.0, 5.0, z_floor=0.0, z_ceil=2.8)
+    zf_sill = env_base.z_floor_grid.copy()
+    zc_lintel = env_base.z_ceil_grid.copy()
+    for r_i in range(zf_sill.shape[0]):
+        y_w = env_base.hf_origin_xy[1] + (r_i + 0.5) * env_base.hf_cell_m
+        if 1.75 <= y_w <= 2.25:
+            zf_sill[r_i, :] = 0.65
+            zc_lintel[r_i, :] = 2.45
+    env = replace(env_base, z_floor_grid=zf_sill, z_ceil_grid=zc_lintel)
+
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 7.0, 6.0, default_class=1)
+    _paint_bev_rect(prob, (-1.0, -1.0), 0.3, -0.1, 3.7, 0.1, cls_id=2, val=0.92)
+    _paint_bev_rect(prob, (-1.0, -1.0), 0.3, 1.9, 3.7, 2.1, cls_id=4, val=0.92)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    xs = np.arange(0.5, 3.5, 0.04)
+    zs_wall = np.arange(0.05, 2.75, 0.04)
+    gx_w, gz_w = np.meshgrid(xs, zs_wall, indexing="ij")
+    pts_wall = np.column_stack((gx_w.ravel(), rng.normal(0.0, 0.002, gx_w.size), gz_w.ravel()))
+
+    zs_pane = np.arange(0.75, 2.20, 0.04)
+    gx_p, gz_p = np.meshgrid(xs, zs_pane, indexing="ij")
+    pts_pane = np.column_stack((gx_p.ravel(), rng.normal(2.0, 0.002, gx_p.size), gz_p.ravel()))
+
+    pts_all = np.vstack((pts_wall, pts_pane))
+    normals_all = np.tile([0.0, 1.0, 0.0], (len(pts_all), 1))
+    faces = extract_hysac_wall_faces(
+        _make_voxel_field(pts_all, normals_all), sem_bev, env, config=HysacConfig()
+    )
+    assert len(faces) == 1
+    assert abs(0.5 * (faces[0].p1_xy[1] + faces[0].p2_xy[1])) <= 0.05
+
+
+def test_t4_u25_zero_offset_parallel_guard_and_mixed_wall_opening_edge_cost() -> None:
+    # Part 1: zero-offset skewed parallel neighbor blocks long stub march through its span.
+    prob_p, _ = _make_synthetic_bev((-1.0, -1.0), 6.0, 7.0, default_class=1)
+    _paint_bev_rect(prob_p, (-1.0, -1.0), 1.85, 0.0, 2.15, 4.6, cls_id=2, val=0.92)
+    sem_p = _wrap_semantic_bev(prob_p, (-1.0, -1.0))
+    env_p = _make_envelope(-1.0, -1.0, 5.0, 6.0)
+    segs_p = (
+        ((2.0, 0.2), (2.0, 0.5)),
+        ((1.88, 1.0), (2.10, 4.5)),
+    )
+    ext_p = _extend_segments_to_first_crossing(
+        segs_p, [0.12, 0.12], [None, None], sem_p, env_p, CellPlanConfig()
+    )
+    assert ext_p[0][1][1] <= 1.90
+
+    # Part 2: per-u edge scoring keeps 50% wall + 50% opening partition ON and class-6 cabinet OFF.
+    prob_m, _ = _make_synthetic_bev((-1.0, -1.0), 6.0, 6.0, default_class=0)
+    _paint_bev_rect(prob_m, (-1.0, -1.0), 0.05, 0.05, 3.95, 3.95, cls_id=1, val=0.90)
+    _paint_bev_rect(prob_m, (-1.0, -1.0), -0.06, -0.06, 4.06, 0.06, cls_id=2, val=0.92)
+    _paint_bev_rect(prob_m, (-1.0, -1.0), -0.06, 3.94, 4.06, 4.06, cls_id=2, val=0.92)
+    _paint_bev_rect(prob_m, (-1.0, -1.0), -0.06, 0.0, 0.06, 4.0, cls_id=2, val=0.92)
+    _paint_bev_rect(prob_m, (-1.0, -1.0), 3.94, 0.0, 4.06, 4.0, cls_id=2, val=0.92)
+    # Mixed middle partition at x=2.0: bottom [0, 2] solid wall (prob[2]=0.25), top [2, 4] opening.
+    _paint_bev_rect(prob_m, (-1.0, -1.0), 1.94, 0.05, 2.06, 2.0, cls_id=2, val=0.25)
+    _paint_bev_rect(prob_m, (-1.0, -1.0), 1.94, 2.0, 2.06, 3.95, cls_id=3, val=0.60)
+    # Flush class-6 cabinet at x=1.0 (zero wall/open sem, low HYSAC).
+    _paint_bev_rect(prob_m, (-1.0, -1.0), 0.94, 0.1, 1.06, 3.9, cls_id=6, val=0.90)
+    sem_m = _wrap_semantic_bev(prob_m, (-1.0, -1.0))
+    env_m = _make_envelope(-1.0, -1.0, 5.0, 5.0, camera_origins_xy=np.empty((0, 2)))
+
+    def _mf(
+        fid: int,
+        p1: tuple[float, float],
+        p2: tuple[float, float],
+        n: tuple[float, float],
+        sup: float = 0.90,
+    ) -> WallFaceCandidate:
+        return WallFaceCandidate(
+            fid, p1, p2, n, 0.0, 2.8, 200, 0.005, sup, "adaptive_relative", 0.90, None
+        )
+
+    faces_m = (
+        _mf(0, (0.0, 0.0), (4.0, 0.0), (0.0, 1.0)),
+        _mf(1, (0.0, 4.0), (4.0, 4.0), (0.0, -1.0)),
+        _mf(2, (0.0, 0.0), (0.0, 4.0), (1.0, 0.0)),
+        _mf(3, (4.0, 0.0), (4.0, 4.0), (-1.0, 0.0)),
+        _mf(4, (2.0, 0.0), (2.0, 2.0), (-1.0, 0.0), sup=0.65),
+        _mf(5, (1.0, 0.0), (1.0, 4.0), (-1.0, 0.0), sup=0.30),
+    )
+    diag: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    graph_m = solve_cellplan_milp(faces_m, (), sem_m, env_m, edge_diagnostics=diag)
+    assert graph_m.milp_status == 0
+    assert len(graph_m.rooms) == 2
+    mid_costs = [
+        cost
+        for ep0, ep1, cost in diag
+        if abs(0.5 * (ep0[0] + ep1[0]) - 2.0) < 0.20 and abs(ep0[0] - ep1[0]) < 0.05
+    ]
+    cab_costs = [
+        cost
+        for ep0, ep1, cost in diag
+        if abs(0.5 * (ep0[0] + ep1[0]) - 1.0) < 0.20 and abs(ep0[0] - ep1[0]) < 0.05
+    ]
+    assert mid_costs and min(mid_costs) < 0.0
+    assert cab_costs and min(cab_costs) > 0.0
+
+
+def test_t4_u26_hysac_residual_peel_recovers_stepped_wall_without_ghost_shells() -> None:
+    rng = np.random.default_rng(115)
+    env = _make_envelope(-1.0, -1.0, 9.0, 9.0, z_floor=0.0, z_ceil=2.8)
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 10.0, 10.0, default_class=1)
+    _paint_bev_rect(prob, (-1.0, -1.0), 4.80, -0.1, 5.15, 6.2, cls_id=2, val=0.92)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    # Wall A (primary, dominant) at x=4.93, y=[2.75, 6.00]
+    ys_a = np.arange(2.75, 6.00, 0.04)
+    zs_a = np.arange(0.05, 2.75, 0.04)
+    gy_a, gz_a = np.meshgrid(ys_a, zs_a, indexing="ij")
+    pts_a = np.column_stack((rng.normal(4.930, 0.002, gy_a.size), gy_a.ravel(), gz_a.ravel()))
+
+    # Stepped Wall B at x=4.985 (0.055 m offset inside KDE peak merge zone), y=[0.00, 2.65]
+    ys_b = np.arange(0.00, 2.65, 0.05)
+    zs_b = np.arange(0.10, 2.70, 0.14)
+    gy_b, gz_b = np.meshgrid(ys_b, zs_b, indexing="ij")
+    pts_b = np.column_stack((rng.normal(4.985, 0.002, gy_b.size), gy_b.ravel(), gz_b.ravel()))
+
+    pts_all = np.vstack((pts_a, pts_b))
+    normals_all = np.tile([1.0, 0.0, 0.0], (len(pts_all), 1))
+    faces = extract_hysac_wall_faces(
+        _make_voxel_field(pts_all, normals_all), sem_bev, env, config=HysacConfig()
+    )
+
+    xs_mid = [0.5 * (f.p1_xy[0] + f.p2_xy[0]) for f in faces]
+    ys_mid = [0.5 * (f.p1_xy[1] + f.p2_xy[1]) for f in faces]
+    wall_a_faces = [
+        (xm, ym, f) for xm, ym, f in zip(xs_mid, ys_mid, faces, strict=True) if ym >= 2.70
+    ]
+    wall_b_faces = [
+        (xm, ym, f) for xm, ym, f in zip(xs_mid, ys_mid, faces, strict=True) if ym <= 2.68
+    ]
+    assert len(wall_a_faces) == 1
+    assert len(wall_b_faces) == 1
+    assert abs(wall_a_faces[0][0] - 4.930) <= 0.015
+    assert abs(wall_b_faces[0][0] - 4.985) <= 0.015
+    assert wall_a_faces[0][2].fit_rmse_m < 0.015
+    assert wall_b_faces[0][2].fit_rmse_m < 0.015
+
+
+def test_t4_u27_ceil_rescue_recovers_wall_under_sloped_soffit_and_shaft() -> None:
+    rng = np.random.default_rng(116)
+    env_base = _make_envelope(-1.0, -1.0, 9.0, 7.0, z_floor=0.0, z_ceil=2.65)
+    zc_grid = env_base.z_ceil_grid.copy()
+    for r_i in range(zc_grid.shape[0]):
+        y_w = env_base.hf_origin_xy[1] + (r_i + 0.5) * env_base.hf_cell_m
+        for c_i in range(zc_grid.shape[1]):
+            x_w = env_base.hf_origin_xy[0] + (c_i + 0.5) * env_base.hf_cell_m
+            if 4.4 <= x_w <= 5.6:
+                if 0.0 <= y_w < 1.3:
+                    zc_grid[r_i, c_i] = 1.80
+                elif 1.3 <= y_w <= 2.7:
+                    zc_grid[r_i, c_i] = 6.00
+    from dataclasses import replace
+
+    env = replace(
+        env_base,
+        z_ceil_grid=zc_grid,
+        z_ceil_median_m=float(np.median(zc_grid)),
+        z_bounds_m=(-0.25, 6.20),
+    )
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 10.0, 8.0, default_class=6)
+    sem_bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+    # Full-height stairwell wall (x=5.0, z=[0.05, 2.60]) reaching story ceiling under soffit.
+    ys_s = np.arange(0.0, 2.55, 0.04)
+    zs_s = np.arange(0.05, 2.62, 0.04)
+    gy_s, gz_s = np.meshgrid(ys_s, zs_s, indexing="ij")
+    pts_stair = np.column_stack((rng.normal(5.0, 0.002, gy_s.size), gy_s.ravel(), gz_s.ravel()))
+
+    # Low clutter counter at x=2.0 (z in [0.05, 1.05]) must be rejected.
+    zs_c = np.arange(0.05, 1.05, 0.04)
+    gy_c, gz_c = np.meshgrid(ys_s, zs_c, indexing="ij")
+    pts_ctr = np.column_stack((rng.normal(2.0, 0.002, gy_c.size), gy_c.ravel(), gz_c.ravel()))
+
+    pts_all = np.vstack((pts_stair, pts_ctr))
+    normals_all = np.tile([1.0, 0.0, 0.0], (len(pts_all), 1))
+    faces = extract_hysac_wall_faces(
+        _make_voxel_field(pts_all, normals_all), sem_bev, env, config=HysacConfig()
+    )
+    assert len(faces) == 1
+    assert abs(0.5 * (faces[0].p1_xy[0] + faces[0].p2_xy[0]) - 5.0) <= 0.05
 
 
 def test_t4_r1_real_scan_4012() -> None:

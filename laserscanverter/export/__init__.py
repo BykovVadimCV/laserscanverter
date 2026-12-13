@@ -5,6 +5,7 @@ from laserscanverter.export.ifc4_archicad import (
 from laserscanverter.export.qa_report import (
     audit_ifc_export,
     audit_ifc_file_only,
+    render_diagnostic_overlay,
     render_level_qa_plot,
     write_qa_report,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "audit_ifc_export",
     "audit_ifc_file_only",
     "export_ifc4_archicad",
+    "render_diagnostic_overlay",
     "render_level_qa_plot",
     "write_qa_report",
 ]

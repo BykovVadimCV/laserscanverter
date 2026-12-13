@@ -7,7 +7,14 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import ndimage
 
-from laserscanverter.contracts import PointChunk, StationRecord, VoxelField
+from laserscanverter.contracts import (
+    LevelEnvelope,
+    PointChunk,
+    SemanticBEVBundle,
+    StationRecord,
+    VoxelField,
+)
+from laserscanverter.preprocess.level_isolation import query_level_heights
 
 COS_GRAZING_CUTOFF = math.cos(math.radians(85.0))
 
@@ -39,6 +46,9 @@ class DensityGateConfig:
     tile_size_m: float = 0.05
     lut_cell_m: float = 0.25
     slab_margin_m: float = 0.08
+    local_slab_margin_m: float = 0.15
+    opening_col_prob_min: float = 0.40
+    opening_strip_half_m: float = 0.08
     r_min_m: float = 0.25
     tau_ratio: float = 0.25
     n_min: int = 3
@@ -278,6 +288,64 @@ class StreamingWallTileAccumulator:
         self._accumulate_arrays(voxel_field.xyz.astype(np.float64), voxel_field.counts, None)
 
 
+def build_wall_valid_tile_mask(
+    spec: WallPlaneSpec,
+    z_band_lo_m: float,
+    n_u: int,
+    n_v: int,
+    envelope: LevelEnvelope,
+    semantic_bev: SemanticBEVBundle,
+    *,
+    config: DensityGateConfig | None = None,
+) -> np.ndarray:
+    """Build (n_u, n_v) bool mask over local [z_floor+margin, z_ceil-margin] outside openings."""
+    cfg = config if config is not None else DensityGateConfig()
+    if n_u <= 0 or n_v <= 0:
+        return np.zeros((max(n_u, 0), max(n_v, 0)), dtype=bool)
+    p1 = np.array(spec.p1_xy, dtype=np.float64)
+    p2 = np.array(spec.p2_xy, dtype=np.float64)
+    delta = p2 - p1
+    length = float(np.hypot(delta[0], delta[1]))
+    if length < 1e-4:
+        return np.zeros((n_u, n_v), dtype=bool)
+
+    u_vec = delta / length
+    n_vec = np.array(spec.normal_xy, dtype=np.float64)
+    n_norm = max(float(np.hypot(n_vec[0], n_vec[1])), 1e-12)
+    n_vec = n_vec / n_norm
+
+    u_centers = (np.arange(n_u, dtype=np.float64) + 0.5) * cfg.tile_size_m
+    col_xy = p1[None, :] + u_centers[:, None] * u_vec[None, :]
+    zf_u, zc_u, _ = query_level_heights(envelope, col_xy)
+    zf_u = np.where(np.isfinite(zf_u), zf_u, envelope.z_floor_median_m)
+    zc_u = np.where(np.isfinite(zc_u), zc_u, envelope.z_ceil_median_m)
+
+    px_m = float(semantic_bev.pixel_m)
+    height, width = semantic_bev.shape_hw
+    ox, oy = semantic_bev.origin_xy
+    n_half = max(1, int(math.ceil(cfg.opening_strip_half_m / px_m)))
+    offsets = np.linspace(-cfg.opening_strip_half_m, cfg.opening_strip_half_m, 2 * n_half + 1)
+    pts = col_xy[:, None, :] + offsets[None, :, None] * n_vec[None, None, :]
+    jj = np.floor((pts[:, :, 0] - ox) / px_m).astype(np.int32)
+    ii = height - 1 - np.floor((pts[:, :, 1] - oy) / px_m).astype(np.int32)
+    ok = (ii >= 0) & (ii < height) & (jj >= 0) & (jj < width)
+    p_open_grid = np.zeros((n_u, len(offsets)), dtype=np.float32)
+    if np.any(ok):
+        p_open_grid[ok] = (
+            semantic_bev.prob[3, ii[ok], jj[ok]]
+            + semantic_bev.prob[4, ii[ok], jj[ok]]
+            + semantic_bev.prob[5, ii[ok], jj[ok]]
+        )
+    p_open_u = np.max(p_open_grid, axis=1)
+
+    v_centers = z_band_lo_m + (np.arange(n_v, dtype=np.float64) + 0.5) * cfg.tile_size_m
+    z_in = (v_centers[None, :] >= zf_u[:, None] + cfg.local_slab_margin_m) & (
+        v_centers[None, :] <= zc_u[:, None] - cfg.local_slab_margin_m
+    )
+    col_solid = p_open_u < cfg.opening_col_prob_min
+    return z_in & col_solid[:, None]
+
+
 def evaluate_structured_wall_tiles(
     counts_by_station: np.ndarray,
     wall_p1: tuple[float, float],
@@ -288,6 +356,7 @@ def evaluate_structured_wall_tiles(
     *,
     config: DensityGateConfig | None = None,
     two_sided: bool = True,
+    valid_tile_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """Evaluate per-station max-ratio physics gate on a structured multi-station wall grid."""
     cfg = config if config is not None else DensityGateConfig()
@@ -300,6 +369,8 @@ def evaluate_structured_wall_tiles(
         raise ValueError(
             f"counts_by_station has {n_s} stations but {len(stations)} StationRecords were given"
         )
+    if valid_tile_mask is not None and valid_tile_mask.shape != (n_u, n_v):
+        raise ValueError(f"valid_tile_mask shape {valid_tile_mask.shape} != {(n_u, n_v)}")
     n_norm = math.hypot(wall_normal[0], wall_normal[1])
     if not math.isfinite(n_norm) or abs(n_norm - 1.0) > 1e-2:
         raise ValueError(f"wall_normal must be unit length, got norm={n_norm}")
@@ -354,7 +425,11 @@ def evaluate_structured_wall_tiles(
         max_ratio = np.maximum(max_ratio, ratio)
 
     passed = (max_ratio >= cfg.tau_ratio) & (max_obs >= cfg.n_min)
-    support_frac = float(np.mean(passed)) if passed.size > 0 else 0.0
+    if valid_tile_mask is not None:
+        passed &= valid_tile_mask
+        support_frac = float(np.mean(passed[valid_tile_mask])) if np.any(valid_tile_mask) else 0.0
+    else:
+        support_frac = float(np.mean(passed)) if passed.size > 0 else 0.0
     return passed, support_frac
 
 
@@ -363,6 +438,7 @@ def evaluate_adaptive_wall_tiles(
     global_wall_median: float,
     *,
     config: DensityGateConfig | None = None,
+    valid_tile_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """Evaluate adaptive local-percentile relative-density gate for unified/hybrid clouds."""
     cfg = config if config is not None else DensityGateConfig()
@@ -371,9 +447,15 @@ def evaluate_adaptive_wall_tiles(
     n_u, n_v = counts_2d.shape
     if n_u == 0 or n_v == 0:
         return np.zeros((n_u, n_v), dtype=bool), 0.0
+    if valid_tile_mask is not None and valid_tile_mask.shape != (n_u, n_v):
+        raise ValueError(f"valid_tile_mask shape {valid_tile_mask.shape} != {(n_u, n_v)}")
 
     counts_f = counts_2d.astype(np.float64, copy=False)
-    occ = counts_f >= cfg.n_min
+    occ = (
+        (counts_f >= cfg.n_min) & valid_tile_mask
+        if valid_tile_mask is not None
+        else counts_f >= cfg.n_min
+    )
     if not np.any(occ):
         return np.zeros((n_u, n_v), dtype=bool), 0.0
 
@@ -394,5 +476,9 @@ def evaluate_adaptive_wall_tiles(
         np.maximum(np.minimum(cfg.alpha_loc * ref_smooth, cap_term), floor_term),
     )
     passed = counts_f >= col_thresh[:, None]
-    support_frac = float(np.mean(passed))
+    if valid_tile_mask is not None:
+        passed &= valid_tile_mask
+        support_frac = float(np.mean(passed[valid_tile_mask])) if np.any(valid_tile_mask) else 0.0
+    else:
+        support_frac = float(np.mean(passed))
     return passed, support_frac

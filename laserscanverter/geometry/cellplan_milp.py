@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy import optimize, sparse
+from scipy import ndimage, optimize, sparse
 from scipy.spatial import cKDTree
 
 from laserscanverter.contracts import (
@@ -27,7 +27,10 @@ from laserscanverter.geometry.hysac_fit import (
     CurvedBayArc,
     HysacConfig,
     _sample_bev_prob,
-    estimate_exterior_reveal_thickness,
+    _sample_bev_prob_strip_max,
+    _xy_to_bev_ij,
+    consolidate_wall_centerlines,
+    is_perimeter_rail_transition,
     should_snap_faces,
 )
 from laserscanverter.preprocess.level_isolation import query_level_heights
@@ -37,14 +40,37 @@ from laserscanverter.preprocess.level_isolation import query_level_heights
 class CellPlanConfig:
     """Configuration for exact 2D vector arrangement, HiGHS MILP, and topology cleanup."""
 
-    extend_m: float = 2.5
+    extend_m: float = 1.35
+    max_bridge_extend_m: float = 5.5
+    bridge_struct_prob_min: float = 0.25
+    bridge_dropout_allow_m: float = 0.25
+    bridge_band_pad_m: float = 0.18
+    perim_parallel_guard_sep_m: float = 0.55
+    step_jog_max_perp_m: float = 0.75
+    step_jog_max_gap_m: float = 0.80
+    step_jog_dedup_tol_m: float = 0.15
+    hull_clip_pad_m: float = 0.60
     snap_tol_m: float = 0.01
     sliver_area_m2: float = 0.04
     min_camera_cell_area_m2: float = 0.25
-    edge_wall_neutral_support: float = 0.45
-    sem_edge_weight: float = 0.55
-    hysac_edge_weight: float = 0.45
-    pano_edge_boost: float = 0.25
+    tau_edge: float = 0.38
+    edge_cost_scale: float = 1.5
+    solid_sem_weight: float = 0.35
+    solid_hysac_weight: float = 0.65
+    open_sem_weight: float = 0.85
+    pano_open_weight: float = 0.20
+    edge_band_pad_m: float = 0.06
+    default_edge_thickness_m: float = 0.15
+    outer_unseen_frac_max: float = 0.15
+    small_cell_area_m2: float = 1.5
+    small_cell_min_seen_frac: float = 0.30
+    min_room_area_m2: float = 0.95
+    sliver_merge_max_hysac_cov: float = 0.55
+    unified_anchor_min_area_m2: float = 1.5
+    unified_anchor_min_seen_frac: float = 0.70
+    unified_anchor_min_room_prob: float = 0.75
+    unified_anchor_max_entropy: float = 0.20
+    unified_anchor_bonus: float = 2.0
     mip_rel_gap: float = 1e-3
     milp_time_limit_s: float = 10.0
     default_exterior_thickness_m: float = 0.35
@@ -54,6 +80,8 @@ class CellPlanConfig:
     merge_max_thickness_diff_m: float = 0.03
     min_spur_length_m: float = 0.35
     join_tol_m: float = 0.02
+    wall_room_height_offset_m: float = 0.35
+    height_step_median_window_m: float = 1.20
     height_step_split_m: float = 0.15
     min_split_end_margin_m: float = 0.35
     opening_shift_prob_min: float = 0.30
@@ -153,6 +181,434 @@ def _extend_segments(
         else:
             extended.append((p1, p2))
     return extended
+
+
+def _level_hull_clip_bbox(
+    semantic_bev: SemanticBEVBundle,
+    envelope: LevelEnvelope,
+    pad_m: float,
+) -> tuple[float, float, float, float]:
+    rows, cols = np.nonzero(envelope.interior_hull_mask)
+    if rows.size > 0:
+        hx_lo = envelope.hull_origin_xy[0] + float(cols.min()) * envelope.hull_cell_m - pad_m
+        hx_hi = envelope.hull_origin_xy[0] + float(cols.max() + 1) * envelope.hull_cell_m + pad_m
+        hy_lo = envelope.hull_origin_xy[1] + float(rows.min()) * envelope.hull_cell_m - pad_m
+        hy_hi = envelope.hull_origin_xy[1] + float(rows.max() + 1) * envelope.hull_cell_m + pad_m
+        return hx_lo, hx_hi, hy_lo, hy_hi
+    h_bev, w_bev = semantic_bev.shape_hw
+    ox, oy = semantic_bev.origin_xy
+    px = semantic_bev.pixel_m
+    return ox - pad_m, ox + w_bev * px + pad_m, oy - pad_m, oy + h_bev * px + pad_m
+
+
+def _ray_bbox_limit(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    bbox: tuple[float, float, float, float],
+    max_cap: float,
+) -> float:
+    x_lo, x_hi, y_lo, y_hi = bbox
+    t_limit = max_cap
+    for axis, lo_b, hi_b in ((0, x_lo, x_hi), (1, y_lo, y_hi)):
+        d_ax = float(direction[axis])
+        pos = float(origin[axis])
+        if d_ax > 1e-12:
+            if pos < hi_b:
+                t_limit = min(t_limit, (hi_b - pos) / d_ax)
+            else:
+                return 0.0
+        elif d_ax < -1e-12:
+            if pos > lo_b:
+                t_limit = min(t_limit, (lo_b - pos) / d_ax)
+            else:
+                return 0.0
+    return max(0.0, t_limit)
+
+
+def _perimeter_transition_masks(
+    pts: np.ndarray,
+    n_vec: np.ndarray,
+    thickness_m: float,
+    semantic_bev: SemanticBEVBundle,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return boolean masks (pos_is_room_neg_is_ext, neg_is_room_pos_is_ext) along pts."""
+    n_pts = len(pts)
+    if n_pts == 0:
+        empty = np.zeros(0, dtype=bool)
+        return empty, empty
+    n_unit = n_vec / max(float(np.hypot(n_vec[0], n_vec[1])), 1e-12)
+    probe_offset = max(0.30, 0.5 * thickness_m + 0.28)
+    pos_xy = pts + probe_offset * n_unit[None, :]
+    neg_xy = pts - probe_offset * n_unit[None, :]
+
+    pos_i, pos_j, pos_ok = _xy_to_bev_ij(pos_xy, semantic_bev)
+    neg_i, neg_j, neg_ok = _xy_to_bev_ij(neg_xy, semantic_bev)
+    seen_pos = np.zeros(n_pts, dtype=bool)
+    seen_neg = np.zeros(n_pts, dtype=bool)
+    seen_pos[pos_ok] = semantic_bev.seen_mask[pos_i[pos_ok], pos_j[pos_ok]]
+    seen_neg[neg_ok] = semantic_bev.seen_mask[neg_i[neg_ok], neg_j[neg_ok]]
+
+    p_room_pos = np.where(seen_pos, _sample_bev_prob(pos_xy, semantic_bev, (1, 6)), 0.0)
+    p_room_neg = np.where(seen_neg, _sample_bev_prob(neg_xy, semantic_bev, (1, 6)), 0.0)
+    p_out_pos = _sample_bev_prob(pos_xy, semantic_bev, (0,))
+    p_out_neg = _sample_bev_prob(neg_xy, semantic_bev, (0,))
+
+    int_pos = seen_pos & (p_room_pos >= 0.35)
+    int_neg = seen_neg & (p_room_neg >= 0.35)
+    ext_pos = (~seen_pos) | (p_out_pos >= 0.40)
+    ext_neg = (~seen_neg) | (p_out_neg >= 0.40)
+    return (int_pos & ext_neg), (int_neg & ext_pos)
+
+
+def _is_perimeter_rail_transition(
+    pts: np.ndarray,
+    n_vec: np.ndarray,
+    thickness_m: float,
+    semantic_bev: SemanticBEVBundle,
+) -> bool:
+    """Return True when >=55% of samples separate scanned interior from outside or unseen."""
+    if len(pts) == 0:
+        return False
+    return is_perimeter_rail_transition(pts, n_vec, thickness_m, semantic_bev)
+
+
+def _extend_segments_to_first_crossing(
+    segments_xy: Sequence[tuple[tuple[float, float], tuple[float, float]]],
+    seg_thickness_m: Sequence[float],
+    arc_groups: Sequence[int | None],
+    semantic_bev: SemanticBEVBundle,
+    envelope: LevelEnvelope,
+    config: CellPlanConfig,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Extend straight centerlines to first crossing, bridging openings, rails, and small gaps."""
+    n_seg = len(segments_xy)
+    if n_seg == 0 or config.extend_m <= 0.0:
+        return list(segments_xy)
+
+    clip_bbox = _level_hull_clip_bbox(semantic_bev, envelope, config.hull_clip_pad_m)
+    p1_arr = np.array([seg[0] for seg in segments_xy], dtype=np.float64)
+    p2_arr = np.array([seg[1] for seg in segments_xy], dtype=np.float64)
+    delta_arr = p2_arr - p1_arr
+    len_arr = np.hypot(delta_arr[:, 0], delta_arr[:, 1])
+    u_arr = np.zeros((n_seg, 2), dtype=np.float64)
+    valid_seg = len_arr >= 1e-6
+    u_arr[valid_seg] = delta_arr[valid_seg] / len_arr[valid_seg, None]
+    n_arr = np.column_stack((-u_arr[:, 1], u_arr[:, 0]))
+
+    t_struct_end = np.zeros((n_seg, 2), dtype=np.float64)
+    max_ext = np.zeros((n_seg, 2), dtype=np.float64)
+    cos_collinear = math.cos(math.radians(2.5))
+    step_m = 0.04
+
+    # Pass A: Compute per-endpoint structural + perimeter bridging budgets and open-air caps.
+    for i in range(n_seg):
+        if not valid_seg[i] or arc_groups[i] is not None:
+            continue
+        thick_i = (
+            seg_thickness_m[i] if i < len(seg_thickness_m) else config.default_edge_thickness_m
+        )
+        band_half_i = 0.5 * thick_i + config.bridge_band_pad_m
+        u_i = u_arr[i]
+        n_i = n_arr[i]
+
+        parallel_neighbors: list[int] = []
+        for j_par in range(n_seg):
+            if j_par == i or not valid_seg[j_par] or arc_groups[j_par] is not None:
+                continue
+            if abs(float(np.dot(n_i, n_arr[j_par]))) < 0.98:
+                continue
+            mid_par = 0.5 * (p1_arr[j_par] + p2_arr[j_par])
+            min_perp = min(
+                abs(float(np.dot(pt_par - p1_arr[i], n_i)))
+                for pt_par in (p1_arr[j_par], mid_par, p2_arr[j_par])
+            )
+            if min_perp <= config.perim_parallel_guard_sep_m:
+                parallel_neighbors.append(j_par)
+
+        for end_idx, origin, march_dir in (
+            (0, p1_arr[i], -u_i),
+            (1, p2_arr[i], u_i),
+        ):
+            t_bbox = _ray_bbox_limit(origin, march_dir, clip_bbox, config.max_bridge_extend_m)
+            t_best = 0.0
+            if t_bbox > step_m:
+                n_steps = int(math.floor(t_bbox / step_m))
+                ts = np.arange(1, n_steps + 1, dtype=np.float64) * step_m
+                pts = origin[None, :] + ts[:, None] * march_dir[None, :]
+                covered_by_parallel = np.zeros(len(pts), dtype=bool)
+                for j_par in parallel_neighbors:
+                    rel_par = pts - p1_arr[j_par][None, :]
+                    u_proj = rel_par @ u_arr[j_par]
+                    perp_pts = np.abs(rel_par @ n_arr[j_par])
+                    covered_by_parallel |= (
+                        (u_proj >= 0.0)
+                        & (u_proj <= float(len_arr[j_par]))
+                        & (perp_pts <= config.perim_parallel_guard_sep_m)
+                    )
+                p_struct = _sample_bev_prob_strip_max(
+                    pts, n_i, semantic_bev, (2, 3, 4, 5), band_half_i
+                )
+                p_struct = np.where(covered_by_parallel, 0.0, p_struct)
+                dropout = 0.0
+                for step_k, p_step in enumerate(p_struct):
+                    if float(p_step) >= config.bridge_struct_prob_min:
+                        t_best = float(ts[step_k])
+                        dropout = 0.0
+                    else:
+                        dropout += step_m
+                        if dropout > config.bridge_dropout_allow_m:
+                            break
+
+                trans_pos, trans_neg = _perimeter_transition_masks(pts, n_i, thick_i, semantic_bev)
+                if np.any(covered_by_parallel):
+                    trans_pos &= ~covered_by_parallel
+                    trans_neg &= ~covered_by_parallel
+
+                t_perim = 0.0
+                for trans_mask in (trans_pos, trans_neg):
+                    t_side = 0.0
+                    drop_side = 0.0
+                    for step_k, ok_step in enumerate(trans_mask):
+                        if bool(ok_step):
+                            t_side = float(ts[step_k])
+                            drop_side = 0.0
+                        else:
+                            drop_side += step_m
+                            if drop_side > config.bridge_dropout_allow_m:
+                                break
+                    t_perim = max(t_perim, t_side)
+                t_best = max(t_best, t_perim)
+
+            # Collinear gap bridging toward aligned segment ahead.
+            for j in range(n_seg):
+                if j == i or not valid_seg[j] or arc_groups[j] is not None:
+                    continue
+                if abs(float(np.dot(n_i, n_arr[j]))) < cos_collinear:
+                    continue
+                thick_j = (
+                    seg_thickness_m[j]
+                    if j < len(seg_thickness_m)
+                    else config.default_edge_thickness_m
+                )
+                perp_tol = max(0.08, 0.25 * (thick_i + thick_j))
+                mid_j = 0.5 * (p1_arr[j] + p2_arr[j])
+                if abs(float(np.dot(mid_j - origin, n_i))) > perp_tol:
+                    continue
+                uj_1 = float(np.dot(p1_arr[j] - origin, march_dir))
+                uj_2 = float(np.dot(p2_arr[j] - origin, march_dir))
+                gap = min(uj_1, uj_2)
+                if gap <= 0.0 or gap > min(config.max_bridge_extend_m, t_bbox):
+                    continue
+                can_bridge = gap <= 2.0 * config.extend_m
+                if not can_bridge:
+                    n_g = max(3, int(math.ceil(gap / step_m)))
+                    pad_g = min(0.04, 0.15 * gap)
+                    tg = np.linspace(pad_g, max(pad_g, gap - pad_g), n_g)
+                    pts_g = origin[None, :] + tg[:, None] * march_dir[None, :]
+                    band_g = 0.5 * max(thick_i, thick_j) + config.bridge_band_pad_m
+                    p_struct_g = _sample_bev_prob_strip_max(
+                        pts_g, n_i, semantic_bev, (2, 3, 4, 5), band_g
+                    )
+                    can_bridge = float(
+                        np.mean(p_struct_g)
+                    ) >= config.bridge_struct_prob_min or _is_perimeter_rail_transition(
+                        pts_g,
+                        n_i,
+                        max(thick_i, thick_j),
+                        semantic_bev,
+                    )
+                if can_bridge:
+                    t_best = max(t_best, min(gap + 0.05, t_bbox))
+
+            t_struct_end[i, end_idx] = t_best
+            max_ext[i, end_idx] = min(
+                t_bbox,
+                min(config.max_bridge_extend_m, t_best + config.extend_m),
+            )
+
+    # Pass B: Stop rays at first non-parallel crossing after t_struct_end.
+    cand_p1 = p1_arr - max_ext[:, 0:1] * u_arr
+    cand_len = len_arr + max_ext[:, 0] + max_ext[:, 1]
+
+    out_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for i in range(n_seg):
+        if not valid_seg[i] or arc_groups[i] is not None:
+            out_segments.append(segments_xy[i])
+            continue
+        u_i = u_arr[i]
+        ext_vals = [0.0, 0.0]
+
+        for end_idx, origin, march_dir in (
+            (0, p1_arr[i], -u_i),
+            (1, p2_arr[i], u_i),
+        ):
+            t_cap = float(max_ext[i, end_idx])
+            t_struct = float(t_struct_end[i, end_idx])
+            crossings: list[float] = []
+            for j in range(n_seg):
+                if j == i or not valid_seg[j]:
+                    continue
+                u_j = u_arr[j]
+                cross_sin = float(march_dir[0] * u_j[1] - march_dir[1] * u_j[0])
+                if abs(cross_sin) < 0.15:
+                    continue
+                diff = cand_p1[j] - origin
+                t_ray = float(diff[0] * u_j[1] - diff[1] * u_j[0]) / cross_sin
+                s_j = float(diff[0] * march_dir[1] - diff[1] * march_dir[0]) / cross_sin
+                if 0.001 < t_ray <= t_cap and -0.02 <= s_j <= float(cand_len[j]) + 0.02:
+                    crossings.append(t_ray)
+
+            after = [t_cross for t_cross in crossings if t_cross >= max(0.0, t_struct - 0.05)]
+            if after:
+                ext_vals[end_idx] = min(min(after) + 0.02, t_cap)
+            else:
+                ext_vals[end_idx] = min(t_struct, t_cap)
+
+        q1 = p1_arr[i] - ext_vals[0] * u_i
+        q2 = p2_arr[i] + ext_vals[1] * u_i
+        out_segments.append(((float(q1[0]), float(q1[1])), (float(q2[0]), float(q2[1]))))
+
+    return out_segments
+
+
+def _point_to_segment_dist(pt: np.ndarray, seg_a: np.ndarray, seg_b: np.ndarray) -> float:
+    """Euclidean distance from 2D point pt to closed segment [seg_a, seg_b]."""
+    ab = seg_b - seg_a
+    ab2 = float(np.dot(ab, ab))
+    if ab2 <= 1e-12:
+        return float(np.hypot(pt[0] - seg_a[0], pt[1] - seg_a[1]))
+    t = float(np.clip(np.dot(pt - seg_a, ab) / ab2, 0.0, 1.0))
+    proj = seg_a + t * ab
+    return float(np.hypot(pt[0] - proj[0], pt[1] - proj[1]))
+
+
+def _append_step_jog_connectors(
+    segments_xy: Sequence[tuple[tuple[float, float], tuple[float, float]]],
+    seg_thickness_m: Sequence[float],
+    arc_groups: Sequence[int | None],
+    config: CellPlanConfig,
+) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], list[dict[str, object]]]:
+    """Bridge small parallel/stepped corner jogs between unclosed straight segment endpoints."""
+    out_segments = list(segments_xy)
+    n_seg = len(out_segments)
+    if n_seg < 2:
+        return out_segments, []
+
+    p1_arr = np.array([s[0] for s in out_segments], dtype=np.float64)
+    p2_arr = np.array([s[1] for s in out_segments], dtype=np.float64)
+    d_arr = p2_arr - p1_arr
+    len_arr = np.hypot(d_arr[:, 0], d_arr[:, 1])
+    valid_seg = len_arr >= 1e-6
+    u_arr = np.zeros((n_seg, 2), dtype=np.float64)
+    u_arr[valid_seg] = d_arr[valid_seg] / len_arr[valid_seg, None]
+    n_arr = np.column_stack((-u_arr[:, 1], u_arr[:, 0]))
+
+    # Identify dangling free endpoints not touching any other segment within 0.04 m.
+    free_ends: list[tuple[int, int, np.ndarray]] = []
+    for i in range(n_seg):
+        if not valid_seg[i] or arc_groups[i] is not None:
+            continue
+        for end_idx, pt in ((0, p1_arr[i]), (1, p2_arr[i])):
+            touched = False
+            for j in range(n_seg):
+                if j == i or not valid_seg[j]:
+                    continue
+                if _point_to_segment_dist(pt, p1_arr[j], p2_arr[j]) <= 0.04:
+                    touched = True
+                    break
+            if not touched:
+                free_ends.append((i, end_idx, pt))
+
+    max_dist = math.hypot(config.step_jog_max_gap_m, config.step_jog_max_perp_m)
+    cand_pairs: list[tuple[float, int, int]] = []
+    for ia in range(len(free_ends)):
+        seg_a, _, pt_a = free_ends[ia]
+        for ib in range(ia + 1, len(free_ends)):
+            seg_b, _, pt_b = free_ends[ib]
+            if seg_a == seg_b:
+                continue
+            diff = pt_b - pt_a
+            dist = float(np.hypot(diff[0], diff[1]))
+            if dist <= 0.04 or dist > max_dist:
+                continue
+            fit_a = (
+                abs(float(np.dot(diff, u_arr[seg_a]))) <= config.step_jog_max_gap_m
+                and abs(float(np.dot(diff, n_arr[seg_a]))) <= config.step_jog_max_perp_m
+            )
+            fit_b = (
+                abs(float(np.dot(diff, u_arr[seg_b]))) <= config.step_jog_max_gap_m
+                and abs(float(np.dot(diff, n_arr[seg_b]))) <= config.step_jog_max_perp_m
+            )
+            if fit_a or fit_b:
+                cand_pairs.append((dist, ia, ib))
+
+    cand_pairs.sort(key=lambda entry: entry[0])
+    used_end_idxs: set[int] = set()
+    accepted_mids: list[np.ndarray] = []
+    accepted_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+    connector_records: list[dict[str, object]] = []
+    dedup_tol = config.step_jog_dedup_tol_m
+
+    for dist, ia, ib in cand_pairs:
+        if ia in used_end_idxs or ib in used_end_idxs:
+            continue
+        seg_a, _, pt_a = free_ends[ia]
+        seg_b, _, pt_b = free_ends[ib]
+        mid_cand = 0.5 * (pt_a + pt_b)
+        is_dup = False
+        for k_idx, (acc_a, acc_b) in enumerate(accepted_pairs):
+            if float(np.hypot(*(mid_cand - accepted_mids[k_idx]))) <= dedup_tol:
+                is_dup = True
+                break
+            close_same = (
+                float(np.hypot(*(pt_a - acc_a))) <= dedup_tol
+                and float(np.hypot(*(pt_b - acc_b))) <= dedup_tol
+            )
+            close_swap = (
+                float(np.hypot(*(pt_a - acc_b))) <= dedup_tol
+                and float(np.hypot(*(pt_b - acc_a))) <= dedup_tol
+            )
+            if close_same or close_swap:
+                is_dup = True
+                break
+        if is_dup:
+            continue
+
+        u_conn = (pt_b - pt_a) / max(dist, 1e-6)
+        q1 = pt_a - 0.02 * u_conn
+        q2 = pt_b + 0.02 * u_conn
+        out_segments.append(((float(q1[0]), float(q1[1])), (float(q2[0]), float(q2[1]))))
+
+        thick_a = (
+            seg_thickness_m[seg_a]
+            if seg_a < len(seg_thickness_m)
+            else config.default_edge_thickness_m
+        )
+        thick_b = (
+            seg_thickness_m[seg_b]
+            if seg_b < len(seg_thickness_m)
+            else config.default_edge_thickness_m
+        )
+        conn_thick = 0.5 * (thick_a + thick_b)
+        connector_records.append(
+            {
+                "thickness_m": conn_thick,
+                "left_face_offset_m": 0.5 * conn_thick,
+                "right_face_offset_m": -0.5 * conn_thick,
+                "thickness_source": "prior_default",
+                "source_face_ids": (),
+                "tile_support_frac": 0.0,
+                "fit_rmse_m": 0.01,
+                "orig_p1": pt_a.copy(),
+                "orig_p2": pt_b.copy(),
+            }
+        )
+        used_end_idxs.add(ia)
+        used_end_idxs.add(ib)
+        accepted_mids.append(mid_cand)
+        accepted_pairs.append((pt_a, pt_b))
+
+    return out_segments, connector_records
 
 
 def build_exact_2d_arrangement(
@@ -410,7 +866,7 @@ def build_exact_2d_arrangement(
 def _cell_semantic_stats(
     cell: ArrangementCell, semantic_bev: SemanticBEVBundle
 ) -> tuple[float, float, float, float, float]:
-    """Integrate (p_room, p_out, mean_entropy, mean_margin, seen_frac) over 2 cm pixels in cell."""
+    """Integrate (p_room, p_out, mean_entropy, mean_margin) over seen pixels, plus seen_frac."""
     poly = cell.polygon_xy
     height, width = semantic_bev.shape_hw
     px = semantic_bev.pixel_m
@@ -437,64 +893,117 @@ def _cell_semantic_stats(
         cx, cy = cell.centroid_xy
         jc = min(max(int(math.floor((cx - ox) / px)), 0), width - 1)
         ic = min(max(height - 1 - int(math.floor((cy - oy) / px)), 0), height - 1)
-        p_room = float(semantic_bev.prob[1, ic, jc] + semantic_bev.prob[6, ic, jc])
-        p_out = float(semantic_bev.prob[0, ic, jc])
+        if not bool(semantic_bev.seen_mask[ic, jc]):
+            return 0.0, 1.0, 1.0, 0.0, 0.0
+        p_room = float(
+            semantic_bev.prob[1, ic, jc]
+            + semantic_bev.prob[6, ic, jc]
+            + semantic_bev.prob[7, ic, jc]
+        )
+        p_out = float(semantic_bev.prob[0, ic, jc] + semantic_bev.prob[2, ic, jc])
         return (
             p_room,
             p_out,
             float(semantic_bev.entropy[ic, jc]),
             float(semantic_bev.margin[ic, jc]),
-            float(semantic_bev.seen_mask[ic, jc]),
+            1.0,
         )
 
     i_in = gi.ravel()[inside]
     j_in = gj.ravel()[inside]
-    p_room = float(np.mean(semantic_bev.prob[1, i_in, j_in] + semantic_bev.prob[6, i_in, j_in]))
-    p_out = float(np.mean(semantic_bev.prob[0, i_in, j_in]))
-    ent = float(np.mean(semantic_bev.entropy[i_in, j_in]))
-    margin = float(np.mean(semantic_bev.margin[i_in, j_in]))
-    seen = float(np.mean(semantic_bev.seen_mask[i_in, j_in]))
+    seen_in = np.asarray(semantic_bev.seen_mask[i_in, j_in], dtype=bool)
+    seen = float(np.mean(seen_in))
+    if not np.any(seen_in):
+        return 0.0, 1.0, 1.0, 0.0, seen
+    si = i_in[seen_in]
+    sj = j_in[seen_in]
+    p_room = float(
+        np.mean(
+            semantic_bev.prob[1, si, sj]
+            + semantic_bev.prob[6, si, sj]
+            + semantic_bev.prob[7, si, sj]
+        )
+    )
+    p_out = float(np.mean(semantic_bev.prob[0, si, sj] + semantic_bev.prob[2, si, sj]))
+    ent = float(np.mean(semantic_bev.entropy[si, sj]))
+    margin = float(np.mean(semantic_bev.margin[si, sj]))
     return p_room, p_out, ent, margin, seen
 
 
-def _edge_semantic_support(
-    p0: tuple[float, float], p1: tuple[float, float], semantic_bev: SemanticBEVBundle
-) -> tuple[float, float]:
-    """Sample mean Tier 3 prob[2..5] and entropy in a +/- 6 cm strip along edge (p0, p1)."""
+def _edge_per_u_semantic_support(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    semantic_bev: SemanticBEVBundle,
+    thickness_m: float = 0.15,
+    band_pad_m: float = 0.06,
+) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """Sample per-u perpendicular-max wall/opening probs, mean entropy, and u coordinates."""
     a = np.array(p0, dtype=np.float64)
     b = np.array(p1, dtype=np.float64)
     d = b - a
     length = float(np.hypot(d[0], d[1]))
     if length < 1e-4:
-        return 0.0, 0.5
+        return (
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.float64),
+            0.5,
+            np.zeros(0, dtype=np.float64),
+        )
     u = d / length
     n = np.array([-u[1], u[0]], dtype=np.float64)
-    n_steps = max(3, int(math.ceil(length / 0.04)) + 1)
-    ts = np.linspace(0.0, length, n_steps)
-    centers = a[None, :] + ts[:, None] * u[None, :]
-    offsets = (-0.06, -0.03, 0.0, 0.03, 0.06)
-    max_probs = np.zeros(n_steps, dtype=np.float32)
-    ent_acc = np.zeros(n_steps, dtype=np.float32)
 
     height, width = semantic_bev.shape_hw
-    px = semantic_bev.pixel_m
+    px = max(float(semantic_bev.pixel_m), 1e-3)
     ox, oy = semantic_bev.origin_xy
-    for off in offsets:
-        pts = centers + off * n[None, :]
-        jj = np.floor((pts[:, 0] - ox) / px).astype(np.int32)
-        ii = height - 1 - np.floor((pts[:, 1] - oy) / px).astype(np.int32)
-        ok = (ii >= 0) & (ii < height) & (jj >= 0) & (jj < width)
-        if np.any(ok):
-            p_w = (
-                semantic_bev.prob[2, ii[ok], jj[ok]]
-                + semantic_bev.prob[3, ii[ok], jj[ok]]
-                + semantic_bev.prob[4, ii[ok], jj[ok]]
-                + semantic_bev.prob[5, ii[ok], jj[ok]]
-            )
-            max_probs[ok] = np.maximum(max_probs[ok], p_w)
-            ent_acc[ok] += semantic_bev.entropy[ii[ok], jj[ok]]
 
-    return float(np.mean(max_probs)), float(np.mean(ent_acc) / len(offsets))
+    n_steps = max(3, int(math.ceil(length / px)) + 1)
+    ts = np.linspace(0.0, length, n_steps)
+    centers = a[None, :] + ts[:, None] * u[None, :]
+
+    half_band = max(0.5 * thickness_m + band_pad_m, px)
+    n_half = max(1, int(math.ceil(half_band / px)))
+    offsets = np.linspace(-half_band, half_band, 2 * n_half + 1, dtype=np.float64)
+
+    pts = centers[:, None, :] + offsets[None, :, None] * n[None, None, :]
+    jj = np.floor((pts[:, :, 0] - ox) / px).astype(np.int32)
+    ii = height - 1 - np.floor((pts[:, :, 1] - oy) / px).astype(np.int32)
+    ok = (ii >= 0) & (ii < height) & (jj >= 0) & (jj < width)
+    if not np.any(ok):
+        return (
+            np.zeros(n_steps, dtype=np.float64),
+            np.zeros(n_steps, dtype=np.float64),
+            0.5,
+            ts,
+        )
+
+    p_wall_grid = np.zeros((n_steps, len(offsets)), dtype=np.float32)
+    p_open_grid = np.zeros((n_steps, len(offsets)), dtype=np.float32)
+    p_wall_grid[ok] = semantic_bev.prob[2, ii[ok], jj[ok]]
+    p_open_grid[ok] = (
+        semantic_bev.prob[3, ii[ok], jj[ok]]
+        + semantic_bev.prob[4, ii[ok], jj[ok]]
+        + semantic_bev.prob[5, ii[ok], jj[ok]]
+    )
+    p_wall_u = np.max(p_wall_grid, axis=1).astype(np.float64)
+    p_open_u = np.max(p_open_grid, axis=1).astype(np.float64)
+    mean_ent = float(np.mean(semantic_bev.entropy[ii[ok], jj[ok]]))
+    return p_wall_u, p_open_u, mean_ent, ts
+
+
+def _edge_semantic_support(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    semantic_bev: SemanticBEVBundle,
+    thickness_m: float = 0.15,
+    band_pad_m: float = 0.06,
+) -> tuple[float, float, float]:
+    """Sample mean perpendicular-max wall/opening probs and mean entropy in +/-(t/2 + pad) strip."""
+    p_wall_u, p_open_u, mean_ent, _ = _edge_per_u_semantic_support(
+        p0, p1, semantic_bev, thickness_m=thickness_m, band_pad_m=band_pad_m
+    )
+    if p_wall_u.size == 0:
+        return 0.0, 0.0, mean_ent
+    return float(np.mean(p_wall_u)), float(np.mean(p_open_u)), mean_ent
 
 
 def _arc_to_proxy_chords(
@@ -519,6 +1028,73 @@ def _arc_to_proxy_chords(
     return [(pts[i], pts[i + 1]) for i in range(k_chords)]
 
 
+def _in_interior_hull(xy: np.ndarray, envelope: LevelEnvelope) -> np.ndarray:
+    """Test whether (N, 2) world coords fall inside unflipped interior_hull_mask."""
+    n_pts = len(xy)
+    if n_pts == 0:
+        return np.zeros(0, dtype=bool)
+    mask_hw = envelope.interior_hull_mask
+    height, width = mask_hw.shape
+    cell_m = max(float(envelope.hull_cell_m), 1e-6)
+    col = np.floor((xy[:, 0] - envelope.hull_origin_xy[0]) / cell_m).astype(np.int32)
+    row = np.floor((xy[:, 1] - envelope.hull_origin_xy[1]) / cell_m).astype(np.int32)
+    in_bounds = (row >= 0) & (row < height) & (col >= 0) & (col < width)
+    inside = np.zeros(n_pts, dtype=bool)
+    if np.any(in_bounds):
+        inside[in_bounds] = mask_hw[row[in_bounds], col[in_bounds]]
+    return inside
+
+
+def _query_wall_room_heights(
+    xy: np.ndarray,
+    normal_xy: np.ndarray,
+    thickness_m: float,
+    envelope: LevelEnvelope,
+    config: CellPlanConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Query floor and ceiling heights on interior room side(s) clear of wall sills and soffits."""
+    n_pts = len(xy)
+    if n_pts == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+
+    n_unit = normal_xy / max(float(np.hypot(normal_xy[0], normal_xy[1])), 1e-12)
+    offset_m = 0.5 * thickness_m + max(config.wall_room_height_offset_m, float(envelope.hf_cell_m))
+    pos_xy = xy + offset_m * n_unit[None, :]
+    neg_xy = xy - offset_m * n_unit[None, :]
+
+    zf_pos, zc_pos, in_pos = query_level_heights(envelope, pos_xy)
+    zf_neg, zc_neg, in_neg = query_level_heights(envelope, neg_xy)
+    hull_pos = _in_interior_hull(pos_xy, envelope)
+    hull_neg = _in_interior_hull(neg_xy, envelope)
+
+    fin_pos = in_pos & np.isfinite(zf_pos) & np.isfinite(zc_pos)
+    fin_neg = in_neg & np.isfinite(zf_neg) & np.isfinite(zc_neg)
+    ok_pos = hull_pos & fin_pos
+    ok_neg = hull_neg & fin_neg
+
+    # Fall back to finite BEV height cells where neither side falls inside interior_hull_mask.
+    no_hull = ~(ok_pos | ok_neg)
+    if np.any(no_hull):
+        ok_pos = np.where(no_hull, fin_pos, ok_pos)
+        ok_neg = np.where(no_hull, fin_neg, ok_neg)
+
+    zf_c, zc_c, _ = query_level_heights(envelope, xy)
+    zf_room = np.where(np.isfinite(zf_c), zf_c, envelope.z_floor_median_m).astype(np.float64)
+    zc_room = np.where(np.isfinite(zc_c), zc_c, envelope.z_ceil_median_m).astype(np.float64)
+
+    both = ok_pos & ok_neg
+    only_pos = ok_pos & (~ok_neg)
+    only_neg = ok_neg & (~ok_pos)
+
+    zf_room = np.where(both, np.minimum(zf_pos, zf_neg), zf_room)
+    zc_room = np.where(both, np.maximum(zc_pos, zc_neg), zc_room)
+    zf_room = np.where(only_pos, zf_pos, zf_room)
+    zc_room = np.where(only_pos, zc_pos, zc_room)
+    zf_room = np.where(only_neg, zf_neg, zf_room)
+    zc_room = np.where(only_neg, zc_neg, zc_room)
+    return zf_room, zc_room
+
+
 def _split_wall_at_height_steps(
     wall: WallSegment,
     envelope: LevelEnvelope,
@@ -536,22 +1112,31 @@ def _split_wall_at_height_steps(
         return [wall]
 
     u_vec = delta / length
+    n_vec = np.array([-u_vec[1], u_vec[0]], dtype=np.float64)
     n_steps = max(5, int(math.ceil(length / 0.10)) + 1)
     u_grid = np.linspace(0.0, length, n_steps)
     xy_samples = p1[None, :] + u_grid[:, None] * u_vec[None, :]
-    zf, zc, _ = query_level_heights(envelope, xy_samples)
-    zf = np.where(np.isfinite(zf), zf, envelope.z_floor_median_m)
-    zc = np.where(np.isfinite(zc), zc, envelope.z_ceil_median_m)
+    zf, zc = _query_wall_room_heights(xy_samples, n_vec, wall.thickness_m, envelope, config)
+    band_half = max(0.08, 0.5 * wall.thickness_m + config.edge_band_pad_m)
+    p_open = _sample_bev_prob_strip_max(xy_samples, n_vec, semantic_bev, (3, 4, 5), band_half)
+    solid_mask = p_open < config.opening_shift_prob_min
+    if np.any(solid_mask) and not np.all(solid_mask):
+        zf = np.interp(u_grid, u_grid[solid_mask], zf[solid_mask])
+        zc = np.interp(u_grid, u_grid[solid_mask], zc[solid_mask])
 
-    dz_c = np.abs(np.diff(zc))
-    dz_f = np.abs(np.diff(zf))
+    du = length / max(n_steps - 1, 1)
+    win_k = max(3, int(round(config.height_step_median_window_m / max(du, 1e-3))) | 1)
+    zf_smooth = ndimage.median_filter(zf, size=win_k, mode="nearest")
+    zc_smooth = ndimage.median_filter(zc, size=win_k, mode="nearest")
+
+    dz_c = np.abs(np.diff(zc_smooth))
+    dz_f = np.abs(np.diff(zf_smooth))
     raw_steps = np.flatnonzero(
         (dz_c > config.height_step_split_m) | (dz_f > config.height_step_split_m)
     )
     if raw_steps.size == 0:
         return [wall]
 
-    p_open = _sample_bev_prob(xy_samples, semantic_bev, (3, 4, 5))
     split_us: list[float] = [0.0]
 
     for step_idx in raw_steps:
@@ -587,16 +1172,77 @@ def _split_wall_at_height_steps(
     if len(split_us) <= 2:
         return [wall]
 
-    pieces: list[WallSegment] = []
+    def _span_heights(ua: float, ub: float) -> tuple[float, float]:
+        in_piece = (u_grid >= ua) & (u_grid <= ub)
+        z_bot = float(np.median(zf_smooth[in_piece])) if np.any(in_piece) else wall.z_bottom_m
+        z_top = float(np.median(zc_smooth[in_piece])) if np.any(in_piece) else wall.z_top_m
+        if z_top <= z_bot + 0.20:
+            return wall.z_bottom_m, wall.z_top_m
+        return z_bot, z_top
+
+    raw_spans: list[tuple[float, float, float, float]] = []
     for k in range(len(split_us) - 1):
         ua, ub = split_us[k], split_us[k + 1]
+        z_bot, z_top = _span_heights(ua, ub)
+        raw_spans.append((ua, ub, z_bot, z_top))
+
+    merged_spans: list[tuple[float, float, float, float]] = [raw_spans[0]]
+    for ua, ub, z_bot, z_top in raw_spans[1:]:
+        prev_ua, prev_ub, prev_bot, prev_top = merged_spans[-1]
+        if (
+            abs(z_bot - prev_bot) <= config.height_step_split_m
+            and abs(z_top - prev_top) <= config.height_step_split_m
+        ):
+            comb_bot, comb_top = _span_heights(prev_ua, ub)
+            merged_spans[-1] = (prev_ua, ub, comb_bot, comb_top)
+        else:
+            merged_spans.append((ua, ub, z_bot, z_top))
+
+    blip_merged = True
+    while blip_merged and len(merged_spans) >= 3:
+        blip_merged = False
+        for k_s in range(1, len(merged_spans) - 1):
+            ua, ub, _, _ = merged_spans[k_s]
+            if (ub - ua) < 2.0 * config.min_split_end_margin_m:
+                prev_ua, _, prev_bot, prev_top = merged_spans[k_s - 1]
+                _, next_ub, next_bot, next_top = merged_spans[k_s + 1]
+                if (
+                    abs(prev_bot - next_bot) <= config.height_step_split_m
+                    and abs(prev_top - next_top) <= config.height_step_split_m
+                ):
+                    comb_bot, comb_top = _span_heights(prev_ua, next_ub)
+                    merged_spans[k_s - 1 : k_s + 2] = [(prev_ua, next_ub, comb_bot, comb_top)]
+                    blip_merged = True
+                    break
+
+    if len(merged_spans) <= 1:
+        z_bot, z_top = merged_spans[0][2], merged_spans[0][3]
+        return [
+            WallSegment(
+                wall_id=-1,
+                p1_xy=wall.p1_xy,
+                p2_xy=wall.p2_xy,
+                thickness_m=wall.thickness_m,
+                thickness_source=wall.thickness_source,
+                z_bottom_m=z_bot,
+                z_top_m=z_top,
+                is_external=wall.is_external,
+                left_face_offset_m=wall.left_face_offset_m,
+                right_face_offset_m=wall.right_face_offset_m,
+                arc_center_xy=None,
+                arc_radius_m=None,
+                arc_ccw=None,
+                source_face_ids=wall.source_face_ids,
+                tile_support_frac=wall.tile_support_frac,
+                fit_rmse_m=wall.fit_rmse_m,
+                mean_entropy=wall.mean_entropy,
+            )
+        ]
+
+    pieces: list[WallSegment] = []
+    for ua, ub, z_bot, z_top in merged_spans:
         pa = p1 + ua * u_vec
         pb = p1 + ub * u_vec
-        in_piece = (u_grid >= ua) & (u_grid <= ub)
-        z_bot = float(np.median(zf[in_piece])) if np.any(in_piece) else wall.z_bottom_m
-        z_top = float(np.median(zc[in_piece])) if np.any(in_piece) else wall.z_top_m
-        if z_top <= z_bot + 0.20:
-            z_bot, z_top = wall.z_bottom_m, wall.z_top_m
         pieces.append(
             WallSegment(
                 wall_id=-1,
@@ -730,13 +1376,173 @@ def _classify_wall_junctions(
     return tuple(junctions)
 
 
+def _cleanup_sliver_components(
+    arrangement: PlanarArrangement,
+    active_cells: np.ndarray,
+    active_edges: np.ndarray,
+    edge_hysac_cov: np.ndarray,
+    envelope: LevelEnvelope,
+    config: CellPlanConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Merge open <min_room_area_m2 slivers into larger rooms and drop closed wall-core pockets."""
+    cells_on = active_cells.copy()
+    edges_on = active_edges.copy()
+    n_c = len(arrangement.cells)
+    if n_c == 0 or not np.any(cells_on):
+        return cells_on, edges_on
+
+    cam_xy = envelope.camera_origins_xy
+    for _ in range(8):
+        adj: dict[int, list[int]] = defaultdict(list)
+        for edge in arrangement.edges:
+            if edges_on[edge.edge_id]:
+                continue
+            cl, cr = edge.cell_left, edge.cell_right
+            if cl >= 0 and cr >= 0 and cells_on[cl] and cells_on[cr]:
+                adj[cl].append(cr)
+                adj[cr].append(cl)
+
+        comp_of = np.full(n_c, -1, dtype=np.int32)
+        comps: list[list[int]] = []
+        comp_areas: list[float] = []
+        for cid in range(n_c):
+            if not cells_on[cid] or comp_of[cid] >= 0:
+                continue
+            comp_id = len(comps)
+            stack = [cid]
+            comp_of[cid] = comp_id
+            members: list[int] = []
+            while stack:
+                cur = stack.pop()
+                members.append(cur)
+                for nb in adj[cur]:
+                    if comp_of[nb] < 0:
+                        comp_of[nb] = comp_id
+                        stack.append(nb)
+            comps.append(members)
+            comp_areas.append(float(sum(arrangement.cells[m].area_m2 for m in members)))
+
+        changed = False
+        for comp_id, members in enumerate(comps):
+            if comp_areas[comp_id] >= config.min_room_area_m2:
+                continue
+            has_cam = any(
+                _point_in_polygon(float(cam[0]), float(cam[1]), arrangement.cells[m].polygon_xy)
+                for m in members
+                for cam in cam_xy
+            )
+            if has_cam:
+                continue
+
+            shared_by_nb: dict[int, list[tuple[int, float]]] = defaultdict(list)
+            for edge in arrangement.edges:
+                if not edges_on[edge.edge_id] or edge.arc_group_id is not None:
+                    continue
+                c_l = int(comp_of[edge.cell_left]) if edge.cell_left >= 0 else -1
+                c_r = int(comp_of[edge.cell_right]) if edge.cell_right >= 0 else -1
+                if c_l == comp_id and c_r >= 0 and c_r != comp_id:
+                    nb_id = c_r
+                elif c_r == comp_id and c_l >= 0 and c_l != comp_id:
+                    nb_id = c_l
+                else:
+                    continue
+                if comp_areas[nb_id] >= config.min_room_area_m2:
+                    shared_by_nb[nb_id].append((edge.edge_id, edge.length_m))
+
+            merge_cands: list[tuple[float, float, int]] = []
+            for nb_id, elist in shared_by_nb.items():
+                max_cov = max(float(edge_hysac_cov[eid]) for eid, _ in elist)
+                if max_cov < config.sliver_merge_max_hysac_cov:
+                    tot_len = sum(elen for _, elen in elist)
+                    merge_cands.append((max_cov, -tot_len, nb_id))
+
+            if merge_cands:
+                merge_cands.sort()
+                best_nb = merge_cands[0][2]
+                for eid, _ in shared_by_nb[best_nb]:
+                    edges_on[eid] = False
+                changed = True
+                break
+
+            comp_set = set(members)
+            for m in members:
+                cells_on[m] = False
+            for edge in arrangement.edges:
+                if edge.cell_left in comp_set or edge.cell_right in comp_set:
+                    in_l = edge.cell_left >= 0 and bool(cells_on[edge.cell_left])
+                    in_r = edge.cell_right >= 0 and bool(cells_on[edge.cell_right])
+                    edges_on[edge.edge_id] = in_l != in_r
+            changed = True
+            break
+
+        if not changed:
+            break
+
+    return cells_on, edges_on
+
+
+def _map_edges_to_split_walls(
+    arrangement: PlanarArrangement,
+    active_edges: np.ndarray,
+    split_walls: Sequence[WallSegment],
+    join_tol_m: float,
+) -> dict[int, tuple[int, ...]]:
+    """Map active arrangement edges onto post-merge/split WallSegment IDs."""
+    mapped: dict[int, tuple[int, ...]] = {}
+    perp_tol = join_tol_m + 0.02
+    for edge in arrangement.edges:
+        if not active_edges[edge.edge_id]:
+            continue
+        e0 = np.array(edge.p0_xy, dtype=np.float64)
+        e1 = np.array(edge.p1_xy, dtype=np.float64)
+        e_mid = 0.5 * (e0 + e1)
+        matched: list[int] = []
+        if edge.arc_group_id is not None:
+            for w in split_walls:
+                if w.arc_radius_m is None or w.arc_center_xy is None:
+                    continue
+                cx, cy = w.arc_center_xy
+                r_err = abs(math.hypot(float(e_mid[0]) - cx, float(e_mid[1]) - cy) - w.arc_radius_m)
+                if r_err > 0.05:
+                    continue
+                t1 = math.atan2(w.p1_xy[1] - cy, w.p1_xy[0] - cx)
+                t2 = math.atan2(w.p2_xy[1] - cy, w.p2_xy[0] - cx)
+                tm = math.atan2(float(e_mid[1]) - cy, float(e_mid[0]) - cx)
+                sweep = (t2 - t1) % (2.0 * math.pi) if w.arc_ccw else (t1 - t2) % (2.0 * math.pi)
+                ang_off = (tm - t1) % (2.0 * math.pi) if w.arc_ccw else (t1 - tm) % (2.0 * math.pi)
+                if ang_off <= sweep + 0.05 or ang_off >= 2.0 * math.pi - 0.05:
+                    matched.append(w.wall_id)
+        else:
+            for w in split_walls:
+                if w.arc_radius_m is not None:
+                    continue
+                w0 = np.array(w.p1_xy, dtype=np.float64)
+                w1 = np.array(w.p2_xy, dtype=np.float64)
+                wd = w1 - w0
+                wl = float(np.hypot(wd[0], wd[1]))
+                if wl < 1e-4:
+                    continue
+                wu = wd / wl
+                wn = np.array([-wu[1], wu[0]], dtype=np.float64)
+                d0 = abs(float(np.dot(e0 - w0, wn)))
+                d1 = abs(float(np.dot(e1 - w0, wn)))
+                if d0 <= perp_tol and d1 <= perp_tol:
+                    u0 = float(np.dot(e0 - w0, wu))
+                    u1 = float(np.dot(e1 - w0, wu))
+                    if min(wl, max(u0, u1)) - max(0.0, min(u0, u1)) > 0.01:
+                        matched.append(w.wall_id)
+        if matched:
+            mapped[edge.edge_id] = tuple(matched)
+    return mapped
+
+
 def _trace_room_polygons(
     arrangement: PlanarArrangement,
     active_cells: np.ndarray,
     active_edges: np.ndarray,
     cell_room_probs: Sequence[float],
     envelope: LevelEnvelope,
-    wall_id_by_edge: dict[int, int],
+    wall_id_by_edge: dict[int, tuple[int, ...]] | dict[int, int],
 ) -> tuple[RoomPolygon, ...]:
     """Group active cells connected across inactive edges and trace watertight CCW RoomPolygons."""
     n_c = len(arrangement.cells)
@@ -781,11 +1587,19 @@ def _trace_room_polygons(
             if in_l and not in_r:
                 boundary_next[edge.v0].append(edge.v1)
                 if edge.edge_id in wall_id_by_edge:
-                    bound_wall_ids.add(wall_id_by_edge[edge.edge_id])
+                    mapped_wids = wall_id_by_edge[edge.edge_id]
+                    if isinstance(mapped_wids, tuple):
+                        bound_wall_ids.update(mapped_wids)
+                    else:
+                        bound_wall_ids.add(mapped_wids)
             elif in_r and not in_l:
                 boundary_next[edge.v1].append(edge.v0)
                 if edge.edge_id in wall_id_by_edge:
-                    bound_wall_ids.add(wall_id_by_edge[edge.edge_id])
+                    mapped_wids = wall_id_by_edge[edge.edge_id]
+                    if isinstance(mapped_wids, tuple):
+                        bound_wall_ids.update(mapped_wids)
+                    else:
+                        bound_wall_ids.add(mapped_wids)
 
         # Trace all boundary loops (positive area = CCW exterior, negative = CW interior hole).
         used_he: set[tuple[int, int]] = set()
@@ -876,6 +1690,7 @@ def solve_cellplan_milp(
     voxel_field: object | None = None,
     config: CellPlanConfig | None = None,
     panorama_priors: Sequence[PanoramaOpeningPrior] = (),
+    edge_diagnostics: list[tuple[tuple[float, float], tuple[float, float], float]] | None = None,
 ) -> WallTopologyGraph:
     """Build 2D vector arrangement, solve HiGHS MILP, and emit watertight WallTopologyGraph."""
     cfg = config if config is not None else CellPlanConfig()
@@ -885,100 +1700,37 @@ def solve_cellplan_milp(
             f"!= envelope.level_id={envelope.level_id}"
         )
 
-    # 1. Consolidate paired/unpaired HYSAC faces into candidate centerlines + K-chord arc proxies.
-    face_by_id = {f.face_id: f for f in faces}
-    used_face_ids: set[int] = set()
+    # 1. Consolidate paired/unpaired HYSAC faces into single centerlines + K-chord arc proxies.
     segments_xy: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    seg_thickness_m: list[float] = []
     arc_groups: list[int | None] = []
     seg_meta: list[dict[str, object]] = []
 
-    reveal_thicknesses: list[float] = []
-    unpaired_indices: list[int] = []
-
-    for face in faces:
-        if face.face_id in used_face_ids:
-            continue
-        p1 = np.array(face.p1_xy, dtype=np.float64)
-        p2 = np.array(face.p2_xy, dtype=np.float64)
-        n = np.array(face.normal_xy, dtype=np.float64)
-
-        if face.paired_face_id is not None and face.paired_face_id in face_by_id:
-            partner = face_by_id[face.paired_face_id]
-            used_face_ids.add(face.face_id)
-            used_face_ids.add(partner.face_id)
-            q1 = np.array(partner.p1_xy, dtype=np.float64)
-            q2 = np.array(partner.p2_xy, dtype=np.float64)
-            mid_q = 0.5 * (q1 + q2)
-            signed_sep = float(np.dot(mid_q - p1, n))
-            thickness = max(abs(signed_sep), 0.06)
-            shift = 0.5 * signed_sep * n
-            # Union tangent span of both faces projected onto face centerline.
-            d = p2 - p1
-            seg_len = max(float(np.hypot(d[0], d[1])), 1e-6)
-            u_vec = d / seg_len
-            u_all = (
-                0.0,
-                seg_len,
-                float(np.dot(q1 - p1, u_vec)),
-                float(np.dot(q2 - p1, u_vec)),
-            )
-            c1 = p1 + min(u_all) * u_vec + shift
-            c2 = p1 + max(u_all) * u_vec + shift
-            segments_xy.append(((float(c1[0]), float(c1[1])), (float(c2[0]), float(c2[1]))))
-            arc_groups.append(None)
-            seg_meta.append(
-                {
-                    "thickness_m": thickness,
-                    "thickness_source": "twin_face_measured",
-                    "source_face_ids": (face.face_id, partner.face_id),
-                    "tile_support_frac": max(face.tile_support_frac, partner.tile_support_frac),
-                    "fit_rmse_m": 0.5 * (face.fit_rmse_m + partner.fit_rmse_m),
-                    "orig_p1": c1,
-                    "orig_p2": c2,
-                }
-            )
-        else:
-            used_face_ids.add(face.face_id)
-            est = None
-            if voxel_field is not None:
-                est = estimate_exterior_reveal_thickness(
-                    face,
-                    voxel_field,  # type: ignore[arg-type]
-                    semantic_bev,
-                    config=HysacConfig(),
-                )
-            if est is not None:
-                thickness, t_src = est
-                reveal_thicknesses.append(thickness)
-            else:
-                thickness = cfg.default_exterior_thickness_m
-                t_src = "prior_default"
-                unpaired_indices.append(len(segments_xy))
-
-            # Centerline sits behind the scanned inner face by -thickness / 2 along inward normal.
-            shift = -0.5 * thickness * n
-            c1 = p1 + shift
-            c2 = p2 + shift
-            segments_xy.append(((float(c1[0]), float(c1[1])), (float(c2[0]), float(c2[1]))))
-            arc_groups.append(None)
-            seg_meta.append(
-                {
-                    "thickness_m": thickness,
-                    "thickness_source": t_src,
-                    "source_face_ids": (face.face_id,),
-                    "tile_support_frac": face.tile_support_frac,
-                    "fit_rmse_m": face.fit_rmse_m,
-                    "orig_p1": c1,
-                    "orig_p2": c2,
-                }
-            )
-
-    # Tier B: Perimeter consensus propagation for unpaired walls lacking reveals.
-    if reveal_thicknesses and unpaired_indices:
-        consensus_t = float(np.median(reveal_thicknesses))
-        for s_idx in unpaired_indices:
-            seg_meta[s_idx]["thickness_m"] = consensus_t
-            seg_meta[s_idx]["thickness_source"] = "perimeter_consensus"
+    centerlines = consolidate_wall_centerlines(
+        faces,
+        voxel_field,  # type: ignore[arg-type]
+        semantic_bev,
+        config=HysacConfig(),
+        default_exterior_thickness_m=cfg.default_exterior_thickness_m,
+        default_interior_thickness_m=cfg.default_interior_thickness_m,
+    )
+    for cl in centerlines:
+        segments_xy.append((cl.p1_xy, cl.p2_xy))
+        seg_thickness_m.append(cl.thickness_m)
+        arc_groups.append(None)
+        seg_meta.append(
+            {
+                "thickness_m": cl.thickness_m,
+                "left_face_offset_m": cl.left_face_offset_m,
+                "right_face_offset_m": cl.right_face_offset_m,
+                "thickness_source": cl.thickness_source,
+                "source_face_ids": cl.source_face_ids,
+                "tile_support_frac": cl.tile_support_frac,
+                "fit_rmse_m": cl.fit_rmse_m,
+                "orig_p1": np.array(cl.p1_xy, dtype=np.float64),
+                "orig_p2": np.array(cl.p2_xy, dtype=np.float64),
+            }
+        )
 
     arc_by_group: dict[int, CurvedBayArc] = {}
     for arc in arcs:
@@ -987,10 +1739,13 @@ def solve_cellplan_milp(
         chords = _arc_to_proxy_chords(arc, cfg.arc_max_sagitta_proxy_m)
         for cp1, cp2 in chords:
             segments_xy.append((cp1, cp2))
+            seg_thickness_m.append(arc.thickness_m)
             arc_groups.append(ag_id)
             seg_meta.append(
                 {
                     "thickness_m": arc.thickness_m,
+                    "left_face_offset_m": 0.5 * arc.thickness_m,
+                    "right_face_offset_m": -0.5 * arc.thickness_m,
                     "thickness_source": arc.thickness_source,
                     "source_face_ids": (),
                     "tile_support_frac": 0.90,
@@ -1000,9 +1755,26 @@ def solve_cellplan_milp(
                 }
             )
 
-    arrangement = build_exact_2d_arrangement(
+    ext_segments_xy = _extend_segments_to_first_crossing(
         segments_xy,
-        extend_m=cfg.extend_m,
+        seg_thickness_m,
+        arc_groups,
+        semantic_bev,
+        envelope,
+        cfg,
+    )
+    ext_segments_xy, connector_records = _append_step_jog_connectors(
+        ext_segments_xy,
+        seg_thickness_m,
+        arc_groups,
+        cfg,
+    )
+    for conn_meta in connector_records:
+        seg_meta.append(conn_meta)
+        arc_groups.append(None)
+    arrangement = build_exact_2d_arrangement(
+        ext_segments_xy,
+        extend_m=0.0,
         snap_tol_m=cfg.snap_tol_m,
         sliver_area_m2=cfg.sliver_area_m2,
         arc_groups=arc_groups,
@@ -1029,18 +1801,25 @@ def solve_cellplan_milp(
             warnings=("EMPTY_ARRANGEMENT",),
         )
 
-    # 2. Build uncertainty-weighted cell data terms + camera-origin seeds.
+    # 2. Build uncertainty-weighted cell data terms, outer-margin clamp, and room anchors.
     n_vars = n_cells + n_edges
     cost_vec = np.zeros(n_vars, dtype=np.float64)
     lb = np.zeros(n_vars, dtype=np.float64)
     ub = np.ones(n_vars, dtype=np.float64)
     cell_room_probs: list[float] = []
+    cell_ents: list[float] = []
+    cell_seen_fracs: list[float] = []
 
     for cell in arrangement.cells:
         p_room, p_out, ent, margin, seen = _cell_semantic_stats(cell, semantic_bev)
         cell_room_probs.append(p_room)
-        conf = (1.0 - ent) * (0.5 + 0.5 * margin) * max(seen, 0.1)
-        cost_vec[cell.cell_id] = -cell.area_m2 * conf * (p_room - p_out)
+        cell_ents.append(ent)
+        cell_seen_fracs.append(seen)
+        if seen > 0.0:
+            conf = (1.0 - ent) * (0.5 + 0.5 * margin) * seen
+            cost_vec[cell.cell_id] = -cell.area_m2 * conf * (p_room - p_out)
+        else:
+            cost_vec[cell.cell_id] = 0.1 * cell.area_m2
 
     # Hard camera-origin room seeding on HYBRID_PANORAMAS / structured stations.
     for cam in envelope.camera_origins_xy:
@@ -1053,45 +1832,115 @@ def solve_cellplan_milp(
                     cost_vec[cell.cell_id] -= 5.0 * max(cell.area_m2, 1.0)
                 break
 
-    # 3. Semantic + HYSAC edge wall costs.
+    # Hard-clamp unseeded outer-margin, unscanned, or sparsely-seen small sliver cells to OUTSIDE.
+    for cell in arrangement.cells:
+        cid = cell.cell_id
+        if lb[cid] < 0.5 and (
+            cell_seen_fracs[cid] < cfg.outer_unseen_frac_max
+            or (
+                cell.area_m2 < cfg.small_cell_area_m2
+                and cell_seen_fracs[cid] < cfg.small_cell_min_seen_frac
+            )
+        ):
+            ub[cid] = 0.0
+
+    # Soft interior room anchors for unified scans without camera origins.
+    if len(envelope.camera_origins_xy) == 0:
+        for cell in arrangement.cells:
+            cid = cell.cell_id
+            if (
+                ub[cid] > 0.5
+                and cell.area_m2 >= cfg.unified_anchor_min_area_m2
+                and cell_seen_fracs[cid] >= cfg.unified_anchor_min_seen_frac
+                and cell_room_probs[cid] >= cfg.unified_anchor_min_room_prob
+                and cell_ents[cid] <= cfg.unified_anchor_max_entropy
+            ):
+                cost_vec[cid] -= cfg.unified_anchor_bonus * cell.area_m2
+
+    # 3. Thickness-band perpendicular-max semantic + HYSAC edge wall costs.
     edge_entropies = np.zeros(n_edges, dtype=np.float64)
     edge_hysac_cov = np.zeros(n_edges, dtype=np.float64)
+    edge_best_sid: dict[int, int] = {}
 
     for edge in arrangement.edges:
-        s_sem, e_ent = _edge_semantic_support(edge.p0_xy, edge.p1_xy, semantic_bev)
-        edge_entropies[edge.edge_id] = e_ent
-
-        # HYSAC overlap fraction along atomic edge from source segments.
         best_cov = 0.0
+        best_ov = -1.0
+        best_sid = -1
+        max_thick = cfg.default_edge_thickness_m
         ep0 = np.array(edge.p0_xy, dtype=np.float64)
         ep1 = np.array(edge.p1_xy, dtype=np.float64)
         ed = ep1 - ep0
         e_len = max(edge.length_m, 1e-6)
         eu = ed / e_len
+        sid_spans: list[tuple[float, float, float]] = []
         for sid in edge.source_segment_ids:
+            max_thick = max(max_thick, float(seg_meta[sid]["thickness_m"]))
             op1 = seg_meta[sid]["orig_p1"]
             op2 = seg_meta[sid]["orig_p2"]
             u1 = float(np.dot(op1 - ep0, eu))  # type: ignore[operator]
             u2 = float(np.dot(op2 - ep0, eu))  # type: ignore[operator]
+            sup_s = float(seg_meta[sid]["tile_support_frac"])
+            sid_spans.append((min(u1, u2), max(u1, u2), sup_s))
             ov = max(0.0, min(e_len, max(u1, u2)) - max(0.0, min(u1, u2))) / e_len
-            best_cov = max(best_cov, ov * float(seg_meta[sid]["tile_support_frac"]))
+            if ov > best_ov or best_sid < 0:
+                best_ov = ov
+                best_sid = sid
+            best_cov = max(best_cov, ov * sup_s)
         edge_hysac_cov[edge.edge_id] = best_cov
-
-        pano_boost = 0.0
-        for prior in panorama_priors:
-            mid_pr = 0.5 * (np.array(prior.p1_xy) + np.array(prior.p2_xy))
-            t_pr = float(np.dot(mid_pr - ep0, eu))
-            if 0.0 <= t_pr <= e_len:
-                d_pr = float(np.hypot(*(mid_pr - (ep0 + t_pr * eu))))
-                if d_pr <= 0.20:
-                    pano_boost = cfg.pano_edge_boost
-                    break
-
-        s_wall = min(
-            1.0,
-            cfg.sem_edge_weight * s_sem + cfg.hysac_edge_weight * best_cov + pano_boost,
+        if best_sid >= 0:
+            edge_best_sid[edge.edge_id] = best_sid
+        edge_thick = (
+            float(seg_meta[best_sid]["thickness_m"])
+            if best_sid >= 0 and best_ov > 0.0
+            else max_thick
         )
-        cost_vec[n_cells + edge.edge_id] = edge.length_m * (cfg.edge_wall_neutral_support - s_wall)
+
+        p_wall_u, p_open_u, e_ent, ts = _edge_per_u_semantic_support(
+            edge.p0_xy,
+            edge.p1_xy,
+            semantic_bev,
+            thickness_m=edge_thick,
+            band_pad_m=cfg.edge_band_pad_m,
+        )
+        edge_entropies[edge.edge_id] = e_ent
+
+        if ts.size > 0:
+            hysac_u = np.zeros(len(ts), dtype=np.float64)
+            for u_lo_s, u_hi_s, sup_s in sid_spans:
+                in_s = (ts >= u_lo_s - 0.02) & (ts <= u_hi_s + 0.02)
+                if np.any(in_s):
+                    hysac_u[in_s] = np.maximum(hysac_u[in_s], sup_s)
+
+            i_pano_u = np.zeros(len(ts), dtype=np.float64)
+            for prior in panorama_priors:
+                pr1 = np.array(prior.p1_xy, dtype=np.float64)
+                pr2 = np.array(prior.p2_xy, dtype=np.float64)
+                mid_pr = 0.5 * (pr1 + pr2)
+                t_pr = float(np.dot(mid_pr - ep0, eu))
+                if 0.0 <= t_pr <= e_len:
+                    d_pr = float(np.hypot(*(mid_pr - (ep0 + t_pr * eu))))
+                    if d_pr <= 0.20:
+                        pu1 = float(np.dot(pr1 - ep0, eu))
+                        pu2 = float(np.dot(pr2 - ep0, eu))
+                        if abs(pu2 - pu1) < 0.05:
+                            i_pano_u[:] = 1.0
+                        else:
+                            in_p = (ts >= min(pu1, pu2) - 0.02) & (ts <= max(pu1, pu2) + 0.02)
+                            i_pano_u[in_p] = 1.0
+
+            s_solid_u = cfg.solid_sem_weight * p_wall_u + cfg.solid_hysac_weight * hysac_u
+            s_open_u = cfg.open_sem_weight * p_open_u + cfg.pano_open_weight * i_pano_u
+            s_wall = float(np.mean(np.clip(np.maximum(s_solid_u, s_open_u), 0.0, 1.0)))
+        else:
+            s_wall = 0.0
+
+        cost_vec[n_cells + edge.edge_id] = (
+            cfg.edge_cost_scale * edge.length_m * (cfg.tau_edge - s_wall)
+        )
+        if edge_diagnostics is not None:
+            edge_diagnostics.append(
+                (edge.p0_xy, edge.p1_xy, float(cost_vec[n_cells + edge.edge_id]))
+            )
 
     # 4. Sparse HiGHS constraints: watertight boundary coupling + curved arc equality.
     rows: list[int] = []
@@ -1119,6 +1968,14 @@ def solve_cellplan_milp(
             c_lb.append(-np.inf)
             c_ub.append(0.0)
             row_id += 1
+            if edge.arc_group_id is None:
+                # y_e - x_cl - x_cr <= 0 -> outside-outside edges stay OFF
+                rows.extend((row_id, row_id, row_id))
+                cols.extend((y_col, cl, cr))
+                vals.extend((1.0, -1.0, -1.0))
+                c_lb.append(-np.inf)
+                c_ub.append(0.0)
+                row_id += 1
         elif cl >= 0:
             rows.extend((row_id, row_id))
             cols.extend((cl, y_col))
@@ -1126,6 +1983,14 @@ def solve_cellplan_milp(
             c_lb.append(-np.inf)
             c_ub.append(0.0)
             row_id += 1
+            if edge.arc_group_id is None:
+                # y_e - x_cl <= 0
+                rows.extend((row_id, row_id))
+                cols.extend((y_col, cl))
+                vals.extend((1.0, -1.0))
+                c_lb.append(-np.inf)
+                c_ub.append(0.0)
+                row_id += 1
         elif cr >= 0:
             rows.extend((row_id, row_id))
             cols.extend((cr, y_col))
@@ -1133,6 +1998,16 @@ def solve_cellplan_milp(
             c_lb.append(-np.inf)
             c_ub.append(0.0)
             row_id += 1
+            if edge.arc_group_id is None:
+                # y_e - x_cr <= 0
+                rows.extend((row_id, row_id))
+                cols.extend((y_col, cr))
+                vals.extend((1.0, -1.0))
+                c_lb.append(-np.inf)
+                c_ub.append(0.0)
+                row_id += 1
+        elif edge.arc_group_id is None:
+            ub[y_col] = 0.0
 
     # Equality tie for K-chord proxy edges sharing an arc_group_id.
     edges_by_arc: dict[int, list[int]] = defaultdict(list)
@@ -1171,10 +2046,12 @@ def solve_cellplan_milp(
     sol = milp_res.x
     active_cells = sol[:n_cells] > 0.5
     active_edges = sol[n_cells:] > 0.5
+    active_cells, active_edges = _cleanup_sliver_components(
+        arrangement, active_cells, active_edges, edge_hysac_cov, envelope, cfg
+    )
 
     # 5. Build initial WallSegments (collapsing active K-chord arcs to single curved WallSegments).
     raw_walls: list[WallSegment] = []
-    wall_id_by_edge: dict[int, int] = {}
     emitted_arcs: set[int] = set()
 
     for edge in arrangement.edges:
@@ -1189,8 +2066,6 @@ def solve_cellplan_milp(
             in_r = edge.cell_right >= 0 and bool(active_cells[edge.cell_right])
             is_ext = in_l != in_r
             wid = len(raw_walls)
-            for eid_a in edges_by_arc[edge.arc_group_id]:
-                wall_id_by_edge[eid_a] = wid
             raw_walls.append(
                 WallSegment(
                     wall_id=wid,
@@ -1218,14 +2093,21 @@ def solve_cellplan_milp(
         in_r = edge.cell_right >= 0 and bool(active_cells[edge.cell_right])
         is_ext = in_l != in_r
 
-        # Pick strongest source segment metadata.
-        best_sid = min(edge.source_segment_ids) if edge.source_segment_ids else -1
+        # Pick best overlapping source segment metadata.
+        best_sid = edge_best_sid.get(
+            edge.edge_id, min(edge.source_segment_ids) if edge.source_segment_ids else -1
+        )
         if best_sid >= 0:
             meta_s = seg_meta[best_sid]
             thickness = float(meta_s["thickness_m"])
+            left_off = float(meta_s["left_face_offset_m"])
+            right_off = float(meta_s["right_face_offset_m"])
             t_src: ThicknessSource = meta_s["thickness_source"]  # type: ignore[assignment]
-            if not is_ext and t_src == "prior_default":
+            if not is_ext and t_src in ("prior_default", "perimeter_consensus"):
                 thickness = cfg.default_interior_thickness_m
+                left_off = 0.5 * thickness
+                right_off = -0.5 * thickness
+                t_src = "prior_default"
             src_fids: tuple[int, ...] = meta_s["source_face_ids"]  # type: ignore[assignment]
             rmse = float(meta_s["fit_rmse_m"])
             tsup = float(edge_hysac_cov[edge.edge_id])
@@ -1233,23 +2115,32 @@ def solve_cellplan_milp(
             thickness = (
                 cfg.default_exterior_thickness_m if is_ext else cfg.default_interior_thickness_m
             )
+            left_off = 0.5 * thickness
+            right_off = -0.5 * thickness
             t_src = "prior_default"
             src_fids = ()
             rmse = 0.01
             tsup = 0.0
 
-        mid_xy = np.array(
-            [[0.5 * (edge.p0_xy[0] + edge.p1_xy[0]), 0.5 * (edge.p0_xy[1] + edge.p1_xy[1])]],
-            dtype=np.float64,
+        e_p0 = np.array(edge.p0_xy, dtype=np.float64)
+        e_p1 = np.array(edge.p1_xy, dtype=np.float64)
+        e_vec = e_p1 - e_p0
+        e_len = max(float(np.hypot(e_vec[0], e_vec[1])), 1e-6)
+        e_norm = np.array([-e_vec[1] / e_len, e_vec[0] / e_len], dtype=np.float64)
+        pts_edge = np.vstack(
+            (
+                e_p0 + 0.25 * e_vec,
+                e_p0 + 0.50 * e_vec,
+                e_p0 + 0.75 * e_vec,
+            )
         )
-        zf_m, zc_m, _ = query_level_heights(envelope, mid_xy)
-        z_bot = float(zf_m[0]) if np.isfinite(zf_m[0]) else envelope.z_floor_median_m
-        z_top = float(zc_m[0]) if np.isfinite(zc_m[0]) else envelope.z_ceil_median_m
+        zf_m, zc_m = _query_wall_room_heights(pts_edge, e_norm, thickness, envelope, cfg)
+        z_bot = float(np.median(zf_m)) if np.any(np.isfinite(zf_m)) else envelope.z_floor_median_m
+        z_top = float(np.median(zc_m)) if np.any(np.isfinite(zc_m)) else envelope.z_ceil_median_m
         if z_top <= z_bot + 0.20:
             z_bot, z_top = envelope.z_floor_median_m, envelope.z_ceil_median_m
 
         wid = len(raw_walls)
-        wall_id_by_edge[edge.edge_id] = wid
         raw_walls.append(
             WallSegment(
                 wall_id=wid,
@@ -1260,8 +2151,8 @@ def solve_cellplan_milp(
                 z_bottom_m=z_bot,
                 z_top_m=z_top,
                 is_external=is_ext,
-                left_face_offset_m=0.5 * thickness,
-                right_face_offset_m=-0.5 * thickness,
+                left_face_offset_m=left_off,
+                right_face_offset_m=right_off,
                 arc_center_xy=None,
                 arc_radius_m=None,
                 arc_ccw=None,
@@ -1302,8 +2193,11 @@ def solve_cellplan_milp(
             )
 
     junctions = _classify_wall_junctions(split_walls, join_tol_m=cfg.join_tol_m)
+    mapped_wall_ids_by_edge = _map_edges_to_split_walls(
+        arrangement, active_edges, split_walls, cfg.join_tol_m
+    )
     rooms = _trace_room_polygons(
-        arrangement, active_cells, active_edges, cell_room_probs, envelope, wall_id_by_edge
+        arrangement, active_cells, active_edges, cell_room_probs, envelope, mapped_wall_ids_by_edge
     )
     med_rmse = float(np.median([w.fit_rmse_m for w in split_walls])) if split_walls else 0.0
     mip_gap = (

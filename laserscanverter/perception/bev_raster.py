@@ -387,12 +387,17 @@ class StreamingBEVRasterizer:
         z_ok_pts = pts[ok, 2][in_ctx]
         flat = i_ok * self.width + j_ok
         self._n_points_rasterized += len(flat)
-        self._seen[flat] = True
 
         z_fl = self._z_floor_flat[flat]
         z_cl = self._z_ceil_flat[flat]
         dz_f = z_ok_pts - z_fl
         dz_c = z_cl - z_ok_pts
+
+        # Gate seen_mask to this story's band outside the hull so lower stories never leak into L2.
+        in_level_seen = ((dz_f >= -DEEP_BELOW_M) & (dz_c >= -DEEP_BELOW_M)) | (
+            self.interior_hull_mask[i_ok, j_ok] & (dz_f > -BELOW_DEPTH_M)
+        )
+        self._seen[flat[in_level_seen]] = True
 
         self._floor_vis[flat[np.abs(dz_f) < FLOOR_TOL_M]] = True
         self._ceil_vis[flat[np.abs(dz_c) < FLOOR_TOL_M]] = True

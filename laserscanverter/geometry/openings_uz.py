@@ -17,7 +17,7 @@ from laserscanverter.contracts import (
     SemanticBEVBundle,
     WallSegment,
 )
-from laserscanverter.geometry.hysac_fit import _sample_bev_prob
+from laserscanverter.geometry.hysac_fit import _sample_bev_prob, _sample_bev_prob_strip_max
 from laserscanverter.preprocess.level_isolation import query_level_heights
 
 
@@ -28,6 +28,7 @@ class OpeningConfig:
     pixel_m: float = 0.02
     lut_cell_m: float = 0.25
     wall_band_pad_m: float = 0.06
+    wall_room_height_offset_m: float = 0.35
     fg_band_depth_m: float = 0.55
     smooth_kernel_px: int = 3
     void_rel_thresh: float = 0.22
@@ -41,6 +42,81 @@ class OpeningConfig:
     floor_snap_tol_m: float = 0.12
     ceil_snap_tol_m: float = 0.12
     end_margin_m: float = 0.02
+    ext_window_sill_min_m: float = 0.25
+    ext_window_head_clearance_m: float = 0.05
+    ext_window_min_void_height_m: float = 0.65
+    ext_window_min_width_m: float = 0.55
+    ext_window_recess_min_m: float = 0.08
+    ext_window_phys_conf: float = 0.60
+
+
+def _in_interior_hull(xy: np.ndarray, envelope: LevelEnvelope) -> np.ndarray:
+    """Test whether (N, 2) coordinates fall inside the unflipped interior_hull_mask."""
+    n_pts = len(xy)
+    if n_pts == 0:
+        return np.zeros(0, dtype=bool)
+    mask_hw = envelope.interior_hull_mask
+    height, width = mask_hw.shape
+    cell_m = max(float(envelope.hull_cell_m), 1e-6)
+    col = np.floor((xy[:, 0] - envelope.hull_origin_xy[0]) / cell_m).astype(np.int32)
+    row = np.floor((xy[:, 1] - envelope.hull_origin_xy[1]) / cell_m).astype(np.int32)
+    in_bounds = (row >= 0) & (row < height) & (col >= 0) & (col < width)
+    inside = np.zeros(n_pts, dtype=bool)
+    if np.any(in_bounds):
+        inside[in_bounds] = mask_hw[row[in_bounds], col[in_bounds]]
+    return inside
+
+
+def _query_column_room_heights(
+    col_xy: np.ndarray,
+    col_normals: np.ndarray,
+    thickness_m: float,
+    wall_z_bot: float,
+    wall_z_top: float,
+    envelope: LevelEnvelope,
+    offset_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample room-side floor and ceiling elevations per column clear of wall sills."""
+    n_u = len(col_xy)
+    if n_u == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+    n_norms = np.maximum(np.hypot(col_normals[:, 0], col_normals[:, 1]), 1e-12)
+    u_norms = col_normals / n_norms[:, None]
+    probe_dist = 0.5 * thickness_m + max(offset_m, float(envelope.hf_cell_m))
+    pos_xy = col_xy + probe_dist * u_norms
+    neg_xy = col_xy - probe_dist * u_norms
+
+    zf_pos, zc_pos, in_pos = query_level_heights(envelope, pos_xy)
+    zf_neg, zc_neg, in_neg = query_level_heights(envelope, neg_xy)
+    hull_pos = _in_interior_hull(pos_xy, envelope)
+    hull_neg = _in_interior_hull(neg_xy, envelope)
+
+    fin_pos = in_pos & np.isfinite(zf_pos) & np.isfinite(zc_pos)
+    fin_neg = in_neg & np.isfinite(zf_neg) & np.isfinite(zc_neg)
+    ok_pos = hull_pos & fin_pos
+    ok_neg = hull_neg & fin_neg
+
+    no_hull = ~(ok_pos | ok_neg)
+    if np.any(no_hull):
+        ok_pos = np.where(no_hull, fin_pos, ok_pos)
+        ok_neg = np.where(no_hull, fin_neg, ok_neg)
+
+    zf_center, zc_center, _ = query_level_heights(envelope, col_xy)
+    zf_cols = np.where(np.isfinite(zf_center), zf_center, wall_z_bot).astype(np.float64)
+    zc_cols = np.where(np.isfinite(zc_center), zc_center, wall_z_top).astype(np.float64)
+
+    both = ok_pos & ok_neg
+    only_pos = ok_pos & (~ok_neg)
+    only_neg = ok_neg & (~ok_pos)
+
+    zf_cols = np.where(both, np.minimum(zf_pos, zf_neg), zf_cols)
+    zc_cols = np.where(both, np.maximum(zc_pos, zc_neg), zc_cols)
+    zf_cols = np.where(only_pos, zf_pos, zf_cols)
+    zc_cols = np.where(only_pos, zc_pos, zc_cols)
+    zf_cols = np.where(only_neg, zf_neg, zf_cols)
+    zc_cols = np.where(only_neg, zc_neg, zc_cols)
+    return zf_cols.astype(np.float32), zc_cols.astype(np.float32)
 
 
 @dataclass
@@ -63,6 +139,7 @@ class _CompiledProfileWall:
     z_ceil_col: np.ndarray
     arc_t1: float = 0.0
     arc_sweep: float = 0.0
+    interior_sign: float = 0.0
 
 
 def _wall_length(wall: WallSegment) -> float:
@@ -126,6 +203,7 @@ class StreamingOpeningProfiler:
                         cy + wall.arc_radius_m * np.sin(angles),
                     )
                 )
+                col_normals = np.column_stack((np.cos(angles), np.sin(angles)))
                 u_vec = np.array([1.0, 0.0], dtype=np.float64)
                 n_vec = np.array([0.0, 1.0], dtype=np.float64)
                 pad = fg_outer + 0.05
@@ -140,6 +218,7 @@ class StreamingOpeningProfiler:
                 u_vec = delta / length_m
                 n_vec = np.array([-u_vec[1], u_vec[0]], dtype=np.float64)
                 col_xy = p1[None, :] + u_centers[:, None] * u_vec[None, :]
+                col_normals = np.broadcast_to(n_vec, (n_u, 2)).copy()
                 pad = fg_outer + 0.05
                 x_min = min(wall.p1_xy[0], wall.p2_xy[0]) - pad
                 x_max = max(wall.p1_xy[0], wall.p2_xy[0]) + pad
@@ -148,9 +227,31 @@ class StreamingOpeningProfiler:
                 arc_t1 = 0.0
                 arc_sweep = 0.0
 
-            zf_c, zc_c, _ = query_level_heights(envelope, col_xy)
-            zf_c = np.where(np.isfinite(zf_c), zf_c, wall.z_bottom_m).astype(np.float32)
-            zc_c = np.where(np.isfinite(zc_c), zc_c, wall.z_top_m).astype(np.float32)
+            zf_c, zc_c = _query_column_room_heights(
+                col_xy,
+                col_normals,
+                wall.thickness_m,
+                wall.z_bottom_m,
+                wall.z_top_m,
+                envelope,
+                cfg.wall_room_height_offset_m,
+            )
+            zf_c = np.maximum(zf_c, np.float32(self.z_min_m))
+            zc_c = np.minimum(zc_c, np.float32(self.z_max_m))
+
+            interior_sign = 0.0
+            if wall.is_external:
+                n_norms = np.maximum(np.hypot(col_normals[:, 0], col_normals[:, 1]), 1e-12)
+                u_norms = col_normals / n_norms[:, None]
+                probe_d = 0.5 * wall.thickness_m + max(
+                    cfg.wall_room_height_offset_m, float(envelope.hf_cell_m)
+                )
+                pos_cnt = int(_in_interior_hull(col_xy + probe_d * u_norms, envelope).sum())
+                neg_cnt = int(_in_interior_hull(col_xy - probe_d * u_norms, envelope).sum())
+                if pos_cnt > neg_cnt:
+                    interior_sign = 1.0
+                elif neg_cnt > pos_cnt:
+                    interior_sign = -1.0
 
             self._compiled.append(
                 _CompiledProfileWall(
@@ -172,6 +273,7 @@ class StreamingOpeningProfiler:
                     z_ceil_col=zc_c,
                     arc_t1=arc_t1,
                     arc_sweep=arc_sweep,
+                    interior_sign=interior_sign,
                 )
             )
             self._wall_counts.append(np.zeros((n_u, n_z), dtype=np.uint32))
@@ -310,7 +412,12 @@ class StreamingOpeningProfiler:
                     (iu[in_wall], iz[in_wall]),
                     d_sel[in_wall].astype(np.float32),
                 )
-            in_fg = abs_sel > cw.wall_half_m
+            if cw.interior_sign > 0.0:
+                in_fg = d_sel > cw.wall_half_m
+            elif cw.interior_sign < 0.0:
+                in_fg = d_sel < -cw.wall_half_m
+            else:
+                in_fg = abs_sel > cw.wall_half_m
             if np.any(in_fg):
                 self._fg_occ[w_idx][iu[in_fg], iz[in_fg]] = True
 
@@ -370,9 +477,37 @@ def extract_wall_openings(
             continue
 
         col_xy = _wall_column_xy(cw, px)
-        p_door = _sample_bev_prob(col_xy, semantic_bev, (3,))
-        p_win = _sample_bev_prob(col_xy, semantic_bev, (4,))
-        p_full = _sample_bev_prob(col_xy, semantic_bev, (5,))
+        if cw.wall.arc_radius_m is None or cw.wall.arc_center_xy is None:
+            p_door = _sample_bev_prob_strip_max(
+                col_xy, cw.n_vec, semantic_bev, (3,), cw.wall_half_m
+            )
+            p_win = _sample_bev_prob_strip_max(col_xy, cw.n_vec, semantic_bev, (4,), cw.wall_half_m)
+            p_full = _sample_bev_prob_strip_max(
+                col_xy, cw.n_vec, semantic_bev, (5,), cw.wall_half_m
+            )
+        else:
+            acx, acy = cw.wall.arc_center_xy
+            radial_raw = col_xy - np.array([[acx, acy]], dtype=np.float64)
+            r_norms = np.maximum(np.hypot(radial_raw[:, 0], radial_raw[:, 1]), 1e-12)
+            radial_n = radial_raw / r_norms[:, None]
+            px_bev = max(float(semantic_bev.pixel_m), 1e-3)
+            n_half = max(1, int(math.ceil(cw.wall_half_m / px_bev)))
+            offsets = np.linspace(-cw.wall_half_m, cw.wall_half_m, 2 * n_half + 1, dtype=np.float64)
+            band_xy = (col_xy[:, None, :] + offsets[None, :, None] * radial_n[:, None, :]).reshape(
+                -1, 2
+            )
+            p_door = np.max(
+                _sample_bev_prob(band_xy, semantic_bev, (3,)).reshape(n_u, len(offsets)),
+                axis=1,
+            )
+            p_win = np.max(
+                _sample_bev_prob(band_xy, semantic_bev, (4,)).reshape(n_u, len(offsets)),
+                axis=1,
+            )
+            p_full = np.max(
+                _sample_bev_prob(band_xy, semantic_bev, (5,)).reshape(n_u, len(offsets)),
+                axis=1,
+            )
         p_open = np.maximum.reduce((p_door, p_win, p_full))
 
         # Match any PanoramaOpeningPrior onto this host wall.
@@ -429,8 +564,39 @@ def extract_wall_openings(
         clean_void = ndimage.binary_closing(raw_void, iterations=1)
         clean_void = ndimage.binary_opening(clean_void, iterations=1)
 
-        # Candidate opening u-intervals gated by semantic p_open >= 0.30 or PanoramaOpeningPrior.
-        cand_cols = (p_open >= cfg.sem_open_min) | prior_col_mask
+        phys_win_cols = np.zeros(n_u, dtype=bool)
+        ext_open_2d: np.ndarray | None = None
+        if cw.wall.is_external:
+            elev_recess_raw = (
+                story_valid
+                & (c_6cm >= cfg.void_rel_thresh * solid_med)
+                & (~fg_dilated)
+                & (np.abs(d_mean_6cm - d_face) >= cfg.ext_window_recess_min_m)
+            )
+            elev_recess = ndimage.binary_closing(elev_recess_raw, iterations=1)
+            elev_recess = ndimage.binary_opening(elev_recess, iterations=1)
+            ext_open_2d = clean_void | elev_recess
+
+            elev_mask = (
+                z_centers[None, :] >= cw.z_floor_col[:, None] + cfg.ext_window_sill_min_m
+            ) & (z_centers[None, :] <= cw.z_ceil_col[:, None] - cfg.ext_window_head_clearance_m)
+            lower_band = (z_centers[None, :] >= cw.z_floor_col[:, None] + 0.05) & (
+                z_centers[None, :] < cw.z_floor_col[:, None] + cfg.ext_window_sill_min_m
+            )
+            elev_void_h = np.sum(ext_open_2d & elev_mask, axis=1).astype(np.float64) * px
+            lower_count = np.maximum(np.sum(lower_band, axis=1), 1)
+            floor_void_frac = (
+                np.sum(ext_open_2d & lower_band, axis=1).astype(np.float64) / lower_count
+            )
+            phys_raw = (elev_void_h >= cfg.ext_window_min_void_height_m) & (floor_void_frac < 0.50)
+            phys_lbl, n_phys = ndimage.label(phys_raw)
+            for p_id in range(1, n_phys + 1):
+                p_mask = phys_lbl == p_id
+                if float(p_mask.sum()) * px >= cfg.ext_window_min_width_m:
+                    phys_win_cols |= p_mask
+
+        # Candidate opening u-intervals gated by semantic p_open, prior, or external physical void.
+        cand_cols = (p_open >= cfg.sem_open_min) | prior_col_mask | phys_win_cols
         cand_cols = ndimage.binary_closing(cand_cols, iterations=3)
         col_lbl, n_intervals = ndimage.label(cand_cols)
 
@@ -464,6 +630,36 @@ def extract_wall_openings(
                             int(zs_v.max()) + 1,
                         )
 
+            use_ext_box = False
+            ext_box: tuple[int, int, int, int] | None = None
+            ext_area = 0.0
+            ext_void_frac = 0.0
+            if cw.wall.is_external and ext_open_2d is not None:
+                sub_ext = ext_open_2d[u_c_lo:u_c_hi, :]
+                e_lbl, n_ecomp = ndimage.label(sub_ext, structure=struct_8)
+                for ec in range(1, n_ecomp + 1):
+                    m_ec = e_lbl == ec
+                    area = float(m_ec.sum()) * (px * px)
+                    if area > ext_area:
+                        us_e, zs_e = np.nonzero(m_ec)
+                        h_m = (int(zs_e.max()) - int(zs_e.min()) + 1) * px
+                        w_m = (int(us_e.max()) - int(us_e.min()) + 1) * px
+                        if w_m >= cfg.min_open_width_m and h_m >= cfg.min_open_height_m:
+                            ext_area = area
+                            ext_box = (
+                                u_c_lo + int(us_e.min()),
+                                u_c_lo + int(us_e.max()) + 1,
+                                int(zs_e.min()),
+                                int(zs_e.max()) + 1,
+                            )
+                            ext_void_frac = float(np.sum(sub_void & m_ec)) / max(int(m_ec.sum()), 1)
+                if (
+                    ext_box is not None
+                    and ext_area >= cfg.min_void_area_m2
+                    and (best_box is None or ext_area > 1.25 * best_area)
+                ):
+                    use_ext_box = True
+
             matching_priors = [
                 pr
                 for (pu0, pu1, pr) in wall_priors
@@ -474,7 +670,17 @@ def extract_wall_openings(
             )
 
             source: OpeningSource
-            if best_box is not None and best_area >= cfg.min_void_area_m2:
+            if use_ext_box and ext_box is not None:
+                u0_i, u1_i, z0_i, z1_i = ext_box
+                u_start = u0_i * px
+                u_end = u1_i * px
+                z_sill = cw.z_origin_m + z0_i * px
+                z_head = cw.z_origin_m + z1_i * px
+                if ext_void_frac >= 0.40:
+                    source = "density_drop"
+                else:
+                    source = "jamb_recess+pano" if matching_priors else "jamb_recess"
+            elif best_box is not None and best_area >= cfg.min_void_area_m2:
                 u0_i, u1_i, z0_i, z1_i = best_box
                 u_start = u0_i * px
                 u_end = u1_i * px
@@ -555,6 +761,12 @@ def extract_wall_openings(
             # Classify opening archetype from geometry + semantic probabilities.
             touches_floor = (z_sill - local_floor) <= cfg.floor_snap_tol_m
             touches_ceil = (local_ceil - z_head) <= cfg.ceil_snap_tol_m
+            has_sem_or_prior = bool(float(np.max(p_open[c_slice])) >= cfg.sem_open_min) or bool(
+                matching_priors
+            )
+            if (not has_sem_or_prior) and touches_floor:
+                continue
+
             mean_pd = float(np.mean(p_door[c_slice]))
             mean_pw = float(np.mean(p_win[c_slice]))
             mean_pf = float(np.mean(p_full[c_slice]))
@@ -570,6 +782,8 @@ def extract_wall_openings(
             sem_conf = max(mean_pd, mean_pw, mean_pf)
             if matching_priors:
                 sem_conf = max(sem_conf, max(pr.confidence for pr in matching_priors))
+            if not has_sem_or_prior:
+                sem_conf = max(sem_conf, cfg.ext_window_phys_conf)
 
             # Enforce non-overlapping openings on the same host wall.
             if any(

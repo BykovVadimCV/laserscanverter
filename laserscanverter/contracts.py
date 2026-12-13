@@ -906,6 +906,7 @@ class PipelineConfig:
     enable_pano_sidecar: bool = False
     render_qa_plots: bool = False
     debug_dir: Path | None = None
+    tau_edge: float = 0.38
 
     def __post_init__(self) -> None:
         if self.chunk_size < 10_000:
@@ -914,3 +915,5 @@ class PipelineConfig:
             raise ValueError(f"unsupported verify_crc: {self.verify_crc}")
         if self.device not in ("auto", "cuda", "cpu"):
             raise ValueError(f"unsupported device: {self.device}")
+        if not (0.0 < self.tau_edge < 1.0):
+            raise ValueError(f"tau_edge must be in (0, 1), got {self.tau_edge}")

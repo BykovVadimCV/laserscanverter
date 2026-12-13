@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ from laserscanverter.contracts import (
     IFCValidationResult,
     IngestManifest,
     ParametricBIMArtifact,
+    SemanticBEVBundle,
+    WallFaceCandidate,
     WallSegment,
     WallTopologyGraph,
 )
@@ -668,6 +671,88 @@ def render_level_qa_plot(graph: WallTopologyGraph, out_png_path: Path | str) -> 
         ax.grid(True, linestyle=":", alpha=0.4)
         ax.set_xlabel("X (m)")
         ax.set_ylabel("Y (m)")
+
+    fig.tight_layout()
+    fig.savefig(str(out_path))
+    plt.close(fig)
+    return out_path
+
+
+def render_diagnostic_overlay(
+    density_2cm: np.ndarray,
+    semantic_bev: SemanticBEVBundle,
+    faces: Sequence[WallFaceCandidate],
+    edge_costs: Sequence[tuple[tuple[float, float], tuple[float, float], float]],
+    out_png_path: Path | str,
+) -> Path:
+    """Render 4-layer diagnostic overlay: density, semantics, HYSAC faces, and DCEL edge costs."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+    except ImportError as exc:
+        raise ImportError(
+            "matplotlib>=3.8 is required for diagnostic plots; "
+            "install via 'pip install laserscanverter[qa]'"
+        ) from exc
+
+    out_path = Path(out_png_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    height, width = semantic_bev.shape_hw
+    px = float(semantic_bev.pixel_m)
+    ox, oy = semantic_bev.origin_xy
+    # _xy_to_bev_ij maps row 0 -> y_max and row H-1 -> y_min, matching origin='upper'.
+    extent = (ox, ox + width * px, oy, oy + height * px)
+
+    fig, ax = plt.subplots(figsize=(10, 8), dpi=150)
+    ax.imshow(density_2cm, cmap="gray", vmin=0.0, vmax=1.0, origin="upper", extent=extent)
+
+    sem_rgba = np.zeros((height, width, 4), dtype=np.float32)
+    wall_mask = semantic_bev.seen_mask & (semantic_bev.sem == 2)
+    open_mask = semantic_bev.seen_mask & np.isin(semantic_bev.sem, (3, 4, 5))
+    sem_rgba[wall_mask] = (0.0, 1.0, 1.0, 0.55)
+    sem_rgba[open_mask] = (1.0, 1.0, 0.0, 0.65)
+    ax.imshow(sem_rgba, origin="upper", extent=extent)
+
+    for face in faces:
+        sup = face.tile_support_frac
+        face_color = "#ff2a2a" if sup < 0.30 else ("#ff9900" if sup <= 0.60 else "#00cc44")
+        ax.plot(
+            (face.p1_xy[0], face.p2_xy[0]),
+            (face.p1_xy[1], face.p2_xy[1]),
+            color=face_color,
+            linewidth=1.6,
+            solid_capstyle="round",
+        )
+
+    for p0, p1, c_edge in edge_costs:
+        edge_color = "#00ff66" if c_edge < 0.0 else "#ff3366"
+        ax.plot(
+            (p0[0], p1[0]),
+            (p0[1], p1[1]),
+            color=edge_color,
+            linestyle="--",
+            linewidth=1.1,
+        )
+
+    handles = [
+        Patch(facecolor=(0.0, 1.0, 1.0, 0.55), label="sem == 2 (wall)"),
+        Patch(facecolor=(1.0, 1.0, 0.0, 0.65), label="sem in (3,4,5) (openings)"),
+        Line2D([0], [0], color="#00cc44", lw=1.6, label="HYSAC >0.60"),
+        Line2D([0], [0], color="#ff9900", lw=1.6, label="HYSAC 0.30..0.60"),
+        Line2D([0], [0], color="#ff2a2a", lw=1.6, label="HYSAC <0.30"),
+        Line2D([0], [0], color="#00ff66", lw=1.1, ls="--", label="DCEL c_edge < 0 (ON)"),
+        Line2D([0], [0], color="#ff3366", lw=1.1, ls="--", label="DCEL c_edge >= 0 (OFF)"),
+    ]
+    ax.legend(handles=handles, loc="upper right", fontsize=7, framealpha=0.85)
+    ax.set_title(f"{semantic_bev.label}: 4-Layer Diagnostic Overlay")
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xlabel("X (m)")
+    ax.set_ylabel("Y (m)")
 
     fig.tight_layout()
     fig.savefig(str(out_path))

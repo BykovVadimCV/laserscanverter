@@ -23,8 +23,16 @@ from laserscanverter.contracts import (
     WallTopologyGraph,
 )
 from laserscanverter.export.ifc4_archicad import export_ifc4_archicad
-from laserscanverter.export.qa_report import audit_ifc_export, write_qa_report
-from laserscanverter.geometry.cellplan_milp import align_duplex_perimeter_walls, solve_cellplan_milp
+from laserscanverter.export.qa_report import (
+    audit_ifc_export,
+    render_diagnostic_overlay,
+    write_qa_report,
+)
+from laserscanverter.geometry.cellplan_milp import (
+    CellPlanConfig,
+    align_duplex_perimeter_walls,
+    solve_cellplan_milp,
+)
 from laserscanverter.geometry.hysac_fit import extract_hysac_wall_faces, fit_curved_bay_arcs
 from laserscanverter.geometry.openings_uz import StreamingOpeningProfiler, extract_wall_openings
 from laserscanverter.ingest.stream import E57Stream
@@ -271,7 +279,9 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             if is_structured and reflection_filters:
                 for station in manifest.stations:
                     filt = reflection_filters.get(station.station_id)
-                    for chunk in stream.iter_station_chunks(station.station_id, reuse_buffers=True):
+                    for chunk in stream.iter_station_chunks(
+                        station.station_id, need_normals=True, reuse_buffers=True
+                    ):
                         if filt is not None and len(chunk.xyz) > 0:
                             keep = filt.filter_chunk(chunk.xyz)
                             if not np.all(keep):
@@ -291,7 +301,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                         voxel_core.accumulate_chunk(chunk)
                         del chunk
             else:
-                for chunk in stream.iter_all_chunks(reuse_buffers=True):
+                for chunk in stream.iter_all_chunks(need_normals=True, reuse_buffers=True):
                     voxel_core.accumulate_chunk(chunk)
                     del chunk
 
@@ -313,6 +323,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             # Tier 3: BEV Rasterization & Neural Inference
             model, model_meta = load_bev_model(config.checkpoint_path, device=config.device)
             bev_bundles: list[SemanticBEVBundle] = []
+            density_maps: list[np.ndarray] = []
             for env in envelopes:
                 raster = rasterize_level_bev(
                     stream,
@@ -331,6 +342,8 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     overlap_other_level_mask=overlap_mask,
                     device=config.device,
                 )
+                if config.debug_dir is not None:
+                    density_maps.append(raster.tensor[5].copy())
                 del raster
                 bev_bundles.append(bundle)
                 if config.debug_dir is not None:
@@ -345,17 +358,31 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
 
             # Tier 4: HYSAC + MILP + Streaming Opening Extraction
             raw_graphs: list[WallTopologyGraph] = []
-            for env, bundle in zip(envelopes, bev_bundles, strict=True):
+            for lvl_idx, (env, bundle) in enumerate(zip(envelopes, bev_bundles, strict=True)):
                 faces = extract_hysac_wall_faces(voxel_field, bundle, env)
                 arcs = fit_curved_bay_arcs(voxel_field, bundle, env, faces)
+                edge_diag: list[tuple[tuple[float, float], tuple[float, float], float]] | None = (
+                    [] if config.debug_dir is not None else None
+                )
                 graph = solve_cellplan_milp(
                     faces,
                     arcs,
                     bundle,
                     env,
                     voxel_field=voxel_field,
+                    config=CellPlanConfig(tau_edge=config.tau_edge),
+                    edge_diagnostics=edge_diag,
                 )
+                if config.debug_dir is not None and edge_diag is not None:
+                    render_diagnostic_overlay(
+                        density_maps[lvl_idx],
+                        bundle,
+                        faces,
+                        edge_diag,
+                        config.debug_dir / f"diagnostic_overlay_{env.label}.png",
+                    )
                 raw_graphs.append(graph)
+            del density_maps
 
             # Duplex perimeter alignment when >= 2 levels exist
             if len(raw_graphs) >= 2:

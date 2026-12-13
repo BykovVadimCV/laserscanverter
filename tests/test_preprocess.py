@@ -732,6 +732,159 @@ def test_t2_u7_plannet_8ch_distribution_parity() -> None:
             assert abs(mass_full - mass_stream) / mass_full < 1e-6
 
 
+def test_t2_u8_per_level_clamping_pruning_and_oriented_normals() -> None:
+    rng = np.random.default_rng(88)
+    step = 0.06
+
+    # 1) Duplex with blind-spot hole in L2 floor at x in [2.0, 2.8], y in [2.5, 3.3]
+    # and an open-sided double-height east atrium x in [5.0, 10.0].
+    fl_l1 = _sample_plane_grid((0.0, 10.0), (0.0, 6.0), (0.0, 0.0), step, rng, noise_m=0.002)
+    soffit = _sample_plane_grid((0.0, 5.0), (0.0, 6.0), (2.80, 2.80), step, rng, noise_m=0.002)
+    in_hole_sof = (
+        (soffit[:, 0] >= 1.9)
+        & (soffit[:, 0] <= 2.9)
+        & (soffit[:, 1] >= 2.4)
+        & (soffit[:, 1] <= 3.4)
+    )
+    soffit = soffit[~in_hole_sof]
+    fl_l2 = _sample_plane_grid((0.0, 5.0), (0.0, 6.0), (3.10, 3.10), step, rng, noise_m=0.002)
+    in_hole_l2 = (
+        (fl_l2[:, 0] >= 2.0) & (fl_l2[:, 0] <= 2.8) & (fl_l2[:, 1] >= 2.5) & (fl_l2[:, 1] <= 3.3)
+    )
+    fl_l2 = fl_l2[~in_hole_l2]
+    roof = _sample_plane_grid((0.0, 10.0), (0.0, 6.0), (5.90, 5.90), step, rng, noise_m=0.002)
+    walls_dup = np.vstack(
+        (
+            _sample_plane_grid((0.0, 10.0), (0.0, 0.0), (0.0, 5.90), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 10.0), (6.0, 6.0), (0.0, 5.90), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 0.0), (0.0, 6.0), (0.0, 5.90), step, rng, noise_m=0.002),
+            _sample_plane_grid((10.0, 10.0), (0.0, 6.0), (0.0, 5.90), step, rng, noise_m=0.002),
+        )
+    )
+    core_dup = StreamingVoxelCore(voxel_m=0.03)
+    core_dup.accumulate_chunk(
+        PointChunk(
+            station_id=0, chunk_index=0, xyz=np.vstack((fl_l1, soffit, fl_l2, roof, walls_dup))
+        )
+    )
+    vf_dup = core_dup.finalize(_make_manifest())
+    dup_levels = isolate_levels(vf_dup, _make_manifest(), LevelIsolationConfig())
+    assert len(dup_levels) == 2
+    d_l1, d_l2 = dup_levels
+    assert int(d_l1.interior_hull_mask.sum()) > int(d_l2.interior_hull_mask.sum()) * 1.4
+    _, zc_hole, _ = query_level_heights(d_l1, np.array([[2.4, 2.9]]))
+    _, zc_atrium, _ = query_level_heights(d_l1, np.array([[7.5, 3.0]]))
+    assert float(zc_hole[0]) <= 3.00 + 1e-3
+    assert abs(float(zc_atrium[0]) - 5.90) <= 0.02
+
+    # 2) Ghost upper story (< 10 m^2) above 80 m^2 primary floor is pruned.
+    main_shell = _build_room_shell(0.0, 10.0, 0.0, 8.0, 0.0, 2.90, step, rng)
+    main_front = _sample_plane_grid((0.0, 10.0), (0.0, 0.0), (0.0, 2.90), step, rng, noise_m=0.002)
+    ghost_fl = _sample_plane_grid((0.5, 2.5), (0.5, 2.5), (3.15, 3.15), step, rng, noise_m=0.002)
+    ghost_cl = _sample_plane_grid((0.5, 2.5), (0.5, 2.5), (5.80, 5.80), step, rng, noise_m=0.002)
+    ghost_walls = _sample_plane_grid((0.5, 0.5), (0.5, 2.5), (3.15, 5.80), step, rng, noise_m=0.002)
+    core_ghost = StreamingVoxelCore(voxel_m=0.03)
+    core_ghost.accumulate_chunk(
+        PointChunk(
+            station_id=0,
+            chunk_index=0,
+            xyz=np.vstack((main_shell, main_front, ghost_fl, ghost_cl, ghost_walls)),
+        )
+    )
+    vf_ghost = core_ghost.finalize(_make_manifest())
+    ghost_levels = isolate_levels(vf_ghost, _make_manifest(), LevelIsolationConfig())
+    assert len(ghost_levels) == 1
+
+    # 3) Oriented surface normals prevent a downward (-Z) ceiling at 2.95 m becoming L2 floor.
+    step_ori = 0.025
+    fl_pts = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (0.0, 0.0), step_ori, rng, noise_m=0.002)
+    cl_mid = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (2.95, 2.95), step_ori, rng, noise_m=0.002)
+    cl_top = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (5.90, 5.90), step_ori, rng, noise_m=0.002)
+    w_x0 = _sample_plane_grid((0.0, 0.0), (0.0, 6.0), (0.0, 5.90), step_ori, rng, noise_m=0.002)
+    w_x8 = _sample_plane_grid((8.0, 8.0), (0.0, 6.0), (0.0, 5.90), step_ori, rng, noise_m=0.002)
+    w_y0 = _sample_plane_grid((0.0, 8.0), (0.0, 0.0), (0.0, 5.90), step_ori, rng, noise_m=0.002)
+    w_y6 = _sample_plane_grid((0.0, 8.0), (6.0, 6.0), (0.0, 5.90), step_ori, rng, noise_m=0.002)
+    ori_xyz = np.vstack((fl_pts, cl_mid, cl_top, w_x0, w_x8, w_y0, w_y6))
+    ori_n = np.vstack(
+        (
+            np.tile([0.0, 0.0, 1.0], (len(fl_pts), 1)),
+            np.tile([0.0, 0.0, -1.0], (len(cl_mid), 1)),
+            np.tile([0.0, 0.0, -1.0], (len(cl_top), 1)),
+            np.tile([1.0, 0.0, 0.0], (len(w_x0), 1)),
+            np.tile([-1.0, 0.0, 0.0], (len(w_x8), 1)),
+            np.tile([0.0, 1.0, 0.0], (len(w_y0), 1)),
+            np.tile([0.0, -1.0, 0.0], (len(w_y6), 1)),
+        )
+    ).astype(np.float32)
+    ori_manifest = _make_manifest(has_normals=True, normals_semantic="surface")
+    core_ori = StreamingVoxelCore(voxel_m=0.03)
+    core_ori.accumulate_chunk(PointChunk(station_id=0, chunk_index=0, xyz=ori_xyz, normals=ori_n))
+    vf_ori = core_ori.finalize(ori_manifest)
+    assert vf_ori.normal_source is NormalSource.PRECOMPUTED_VERIFIED
+    ori_levels = isolate_levels(vf_ori, ori_manifest, LevelIsolationConfig())
+    assert len(ori_levels) == 1
+
+
+def test_t2_u9_incoherent_upper_pergola_pruned_flat_duplex_kept() -> None:
+    rng = np.random.default_rng(77)
+    step = 0.04
+
+    # 1) Ground story (10 m x 8 m, z=0..2.85 m) + incoherent outdoor slatted pergola upper tier
+    # (floor spread across 3.10 m and 3.85 m; sparse overhead louvers across 5.15 m and 6.40 m).
+    g_fl = _sample_plane_grid((0.0, 10.0), (0.0, 8.0), (0.0, 0.0), step, rng, noise_m=0.002)
+    g_cl = _sample_plane_grid((0.0, 10.0), (0.0, 8.0), (2.85, 2.85), step, rng, noise_m=0.002)
+    p_fl_lo = _sample_plane_grid((0.5, 5.5), (0.5, 7.5), (3.10, 3.10), step, rng, noise_m=0.002)
+    p_fl_hi = _sample_plane_grid((5.5, 9.5), (0.5, 7.5), (3.85, 3.85), step, rng, noise_m=0.002)
+    p_cl_lo = _sample_plane_grid((0.5, 5.5), (0.5, 7.5), (5.15, 5.15), step, rng, noise_m=0.002)
+    p_cl_hi = _sample_plane_grid((5.5, 9.5), (0.5, 7.5), (6.40, 6.40), step, rng, noise_m=0.002)
+    perim_walls = np.vstack(
+        (
+            _sample_plane_grid((0.0, 10.0), (0.0, 0.0), (0.0, 5.15), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 10.0), (8.0, 8.0), (0.0, 5.15), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 0.0), (0.0, 8.0), (0.0, 5.15), step, rng, noise_m=0.002),
+            _sample_plane_grid((10.0, 10.0), (0.0, 8.0), (0.0, 5.15), step, rng, noise_m=0.002),
+        )
+    )
+    core_perg = StreamingVoxelCore(voxel_m=0.03)
+    core_perg.accumulate_chunk(
+        PointChunk(
+            station_id=0,
+            chunk_index=0,
+            xyz=np.vstack((g_fl, g_cl, p_fl_lo, p_fl_hi, p_cl_lo, p_cl_hi, perim_walls)),
+        )
+    )
+    vf_perg = core_perg.finalize(_make_manifest())
+    perg_levels = isolate_levels(vf_perg, _make_manifest(), LevelIsolationConfig())
+    assert len(perg_levels) == 1
+    assert perg_levels[0].level_id == 0
+
+    # 2) Clean flat duplex (L1 z=0..2.85 m, L2 z=3.10..5.85 m) keeps both stories sequentially.
+    d_l1_fl = _sample_plane_grid((0.0, 10.0), (0.0, 8.0), (0.0, 0.0), step, rng, noise_m=0.002)
+    d_l1_cl = _sample_plane_grid((0.0, 10.0), (0.0, 8.0), (2.85, 2.85), step, rng, noise_m=0.002)
+    d_l2_fl = _sample_plane_grid((0.0, 10.0), (0.0, 8.0), (3.10, 3.10), step, rng, noise_m=0.002)
+    d_l2_cl = _sample_plane_grid((0.0, 10.0), (0.0, 8.0), (5.85, 5.85), step, rng, noise_m=0.002)
+    d_walls = np.vstack(
+        (
+            _sample_plane_grid((0.0, 10.0), (0.0, 0.0), (0.0, 5.85), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 10.0), (8.0, 8.0), (0.0, 5.85), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 0.0), (0.0, 8.0), (0.0, 5.85), step, rng, noise_m=0.002),
+            _sample_plane_grid((10.0, 10.0), (0.0, 8.0), (0.0, 5.85), step, rng, noise_m=0.002),
+        )
+    )
+    core_dup = StreamingVoxelCore(voxel_m=0.03)
+    core_dup.accumulate_chunk(
+        PointChunk(
+            station_id=0,
+            chunk_index=0,
+            xyz=np.vstack((d_l1_fl, d_l1_cl, d_l2_fl, d_l2_cl, d_walls)),
+        )
+    )
+    vf_dup = core_dup.finalize(_make_manifest())
+    dup_levels = isolate_levels(vf_dup, _make_manifest(), LevelIsolationConfig())
+    assert len(dup_levels) == 2
+    assert [lvl.level_id for lvl in dup_levels] == [0, 1]
+
+
 @pytest.mark.slow
 def test_t2_s1_memory_stress_and_adaptive_4cm_guard() -> None:
     # Bounded-voxel streaming stress test exercising the adaptive 3 cm -> 4 cm re-binning guard.
@@ -763,6 +916,40 @@ def test_t2_s1_memory_stress_and_adaptive_4cm_guard() -> None:
     assert any(w.code == "ADAPTIVE_VOXEL_RESIZE_4CM" for w in vf.warnings)
     assert len(vf.xyz) < 120_000
     assert peak_bytes < 280_000_000
+
+
+def test_t2_u10_upper_floor_perimeter_collar_clamps_l1_wall_keeps_atrium() -> None:
+    rng = np.random.default_rng(110)
+    step = 0.06
+    fl_l1 = _sample_plane_grid((0.0, 10.0), (0.0, 6.0), (0.0, 0.0), step, rng, noise_m=0.002)
+    soffit = _sample_plane_grid((0.5, 5.0), (0.5, 5.5), (2.80, 2.80), step, rng, noise_m=0.002)
+    # L2 floor begins at x=0.55 (0.50 m inside x=0.05 perimeter wall, within 1 hf_cell collar).
+    fl_l2 = _sample_plane_grid((0.55, 5.0), (0.5, 5.5), (3.10, 3.10), step, rng, noise_m=0.002)
+    roof = _sample_plane_grid((0.0, 10.0), (0.0, 6.0), (5.90, 5.90), step, rng, noise_m=0.002)
+    walls_box = np.vstack(
+        (
+            _sample_plane_grid((0.0, 10.0), (0.0, 0.0), (0.0, 5.90), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 10.0), (6.0, 6.0), (0.0, 5.90), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.1, 0.1), (0.0, 6.0), (0.0, 5.90), step, rng, noise_m=0.002),
+            _sample_plane_grid((10.0, 10.0), (0.0, 6.0), (0.0, 5.90), step, rng, noise_m=0.002),
+        )
+    )
+    core = StreamingVoxelCore(voxel_m=0.03)
+    core.accumulate_chunk(
+        PointChunk(
+            station_id=0,
+            chunk_index=0,
+            xyz=np.vstack((fl_l1, soffit, fl_l2, roof, walls_box)),
+        )
+    )
+    vf = core.finalize(_make_manifest())
+    levels = isolate_levels(vf, _make_manifest(), LevelIsolationConfig())
+    assert len(levels) == 2
+    lvl_ground, _ = levels
+    _, zc_collar, _ = query_level_heights(lvl_ground, np.array([[0.25, 3.0]]))
+    _, zc_atrium, _ = query_level_heights(lvl_ground, np.array([[8.0, 3.0]]))
+    assert float(zc_collar[0]) <= 3.05
+    assert abs(float(zc_atrium[0]) - 5.90) <= 0.15
 
 
 def test_t2_r1_real_scan_4012() -> None:
