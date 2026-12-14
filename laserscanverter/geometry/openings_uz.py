@@ -595,8 +595,34 @@ def extract_wall_openings(
                 if float(p_mask.sum()) * px >= cfg.ext_window_min_width_m:
                     phys_win_cols |= p_mask
 
-        # Candidate opening u-intervals gated by semantic p_open, prior, or external physical void.
-        cand_cols = (p_open >= cfg.sem_open_min) | prior_col_mask | phys_win_cols
+        # Physical interior-door candidate path: recovers open or flush-recessed interior
+        # doors when PlanNet p_door is muted (0.12..0.29) in cluttered/commercial scans.
+        phys_door_cols = np.zeros(n_u, dtype=bool)
+        if not cw.wall.is_external:
+            door_band = (z_centers[None, :] >= cw.z_floor_col[:, None] + 0.05) & (
+                z_centers[None, :] <= cw.z_floor_col[:, None] + 1.95
+            )
+            int_recess_raw = (
+                story_valid
+                & (c_6cm >= cfg.void_rel_thresh * solid_med)
+                & (~fg_dilated)
+                & (np.abs(d_mean_6cm - d_face) >= cfg.jamb_recess_min_m)
+            )
+            int_recess = ndimage.binary_opening(
+                ndimage.binary_closing(int_recess_raw, iterations=1), iterations=1
+            )
+            void_h = np.sum(clean_void & door_band, axis=1).astype(np.float64) * px
+            recess_h = np.sum((clean_void | int_recess) & door_band, axis=1).astype(np.float64) * px
+            # Strong floor-grounded density void OR muted p_door (>=0.12) corroborated by >=2cm recess
+            door_col_raw = (void_h >= 1.65) | ((p_door >= 0.12) & (recess_h >= 1.65))
+            d_lbl, n_d = ndimage.label(door_col_raw)
+            for d_id in range(1, n_d + 1):
+                d_mask = d_lbl == d_id
+                if float(d_mask.sum()) * px >= 0.60:
+                    phys_door_cols |= d_mask
+
+        # Candidate opening u-intervals gated by semantic p_open, prior, or physical void/recess.
+        cand_cols = (p_open >= cfg.sem_open_min) | prior_col_mask | phys_win_cols | phys_door_cols
         cand_cols = ndimage.binary_closing(cand_cols, iterations=3)
         col_lbl, n_intervals = ndimage.label(cand_cols)
 

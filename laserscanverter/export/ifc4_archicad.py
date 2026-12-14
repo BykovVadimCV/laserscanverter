@@ -480,17 +480,25 @@ def _attach_wall_qa_pset(
     ifc_file: Any, api: dict[str, Any], wall_el: Any, wall: WallSegment
 ) -> None:
     pset_qa = api["pset"].add_pset(ifc_file, product=wall_el, name="Pset_LaserScanverterQA")
+    rmse_mm = float(round(wall.fit_rmse_m * 1000.0, 3))
+    needs_review = bool(
+        wall.thickness_source == "prior_default"
+        or rmse_mm > 15.0
+        or wall.tile_support_frac < 0.50
+        or wall.mean_entropy >= 0.45
+    )
     api["pset"].edit_pset(
         ifc_file,
         pset=pset_qa,
         properties={
             "WallID": int(wall.wall_id),
             "ThicknessSource": str(wall.thickness_source),
-            "FitRMSE_mm": float(round(wall.fit_rmse_m * 1000.0, 3)),
+            "FitRMSE_mm": rmse_mm,
             "TileSupportFrac": float(round(wall.tile_support_frac, 4)),
             "MeanEntropy": float(round(wall.mean_entropy, 4)),
             "IsExternal": bool(wall.is_external),
             "IsCurved": bool(wall.arc_radius_m is not None),
+            "NeedsReview": needs_review,
         },
     )
 

@@ -67,6 +67,8 @@ def crc32c_python(payload: bytes | bytearray | memoryview) -> int:
 def crc32c(payload: bytes | bytearray | memoryview) -> int:
     """Compute Castagnoli CRC32C, dispatching to native google-crc32c when available."""
     if google_crc32c is not None:
+        if isinstance(payload, (memoryview, bytearray)):
+            payload = bytes(payload)
         return int(google_crc32c.value(payload))
     return crc32c_python(payload)
 

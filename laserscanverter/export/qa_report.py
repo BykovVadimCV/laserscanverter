@@ -535,8 +535,13 @@ def audit_ifc_export(
         curved_wall_count_ifc=curved_wall_count_ifc,
         junction_count_expected=junction_expected,
         junction_count_ifc=len(ifc_model.by_type("IfcRelConnectsPathElements")),
-        opening_count_expected=wall_openings_expected + expected_stair_voids,
-        opening_count_ifc=len(ifc_model.by_type("IfcOpeningElement")),
+        opening_count_expected=wall_openings_expected,
+        opening_count_ifc=sum(
+            1
+            for op in ifc_model.by_type("IfcOpeningElement")
+            if getattr(op, "VoidsElements", None)
+            and op.VoidsElements[0].RelatingBuildingElement.is_a("IfcWall")
+        ),
         door_count_expected=door_expected,
         door_count_ifc=len(ifc_model.by_type("IfcDoor")),
         window_count_expected=window_expected,

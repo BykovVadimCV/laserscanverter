@@ -78,7 +78,7 @@ class CellPlanConfig:
     merge_max_angle_deg: float = 1.2
     merge_max_p95_m: float = 0.020
     merge_max_thickness_diff_m: float = 0.03
-    min_spur_length_m: float = 0.35
+    min_spur_length_m: float = 0.80
     join_tol_m: float = 0.02
     wall_room_height_offset_m: float = 0.35
     height_step_median_window_m: float = 1.20
@@ -2165,7 +2165,7 @@ def solve_cellplan_milp(
 
     # 6. Post-MILP cleanup: collinear merging -> spur pruning -> height-step splitting.
     walls_merged = _merge_collinear_walls(raw_walls, cfg)
-    walls_pruned = _prune_dangling_spurs(walls_merged, cfg)
+    walls_pruned = _merge_collinear_walls(_prune_dangling_spurs(walls_merged, cfg), cfg)
 
     split_walls: list[WallSegment] = []
     for w in walls_pruned:
