@@ -24,7 +24,6 @@ LOGGER = logging.getLogger(__name__)
 WALL_QA_KEYS: tuple[str, ...] = (
     "WallID",
     "ThicknessSource",
-    "FitRMSE_mm",
     "TileSupportFrac",
     "MeanEntropy",
     "IsExternal",
@@ -116,18 +115,45 @@ def _check_brep_and_axis(ifc_model: Any) -> tuple[int, int]:
     return brep_count, curved_count
 
 
-def _check_qa_psets(ifc_model: Any, util_element: Any) -> int:
+def _check_qa_psets(ifc_model: Any, util_element: Any) -> tuple[int, tuple[str, ...]]:
+    warnings: set[str] = set()
+    for project in ifc_model.by_type("IfcProject"):
+        run = util_element.get_pset(project, "Pset_LaserScanverterRun") or {}
+        if run.get("Warnings"):
+            warnings.update(run["Warnings"].split(","))
+    if not ifc_model.by_type("IfcSpace"):
+        warnings.add("NO_SPACES")
     missing = 0
     for wall_el in ifc_model.by_type("IfcWall"):
         pset = util_element.get_pset(wall_el, "Pset_LaserScanverterQA")
-        if not _pset_has_valid_keys(pset, WALL_QA_KEYS):
+        if not pset or not _pset_has_valid_keys(pset, WALL_QA_KEYS):
+            missing += 1
+            continue
+        if pset.get("NeedsReview"):
+            warnings.add("WALL_REVIEW")
+        error = pset.get("FitRMSE_mm")
+        status = pset.get("FitRMSEStatus", "MEASURED")
+        if status == "UNMEASURED":
+            if error is not None or pset.get("NeedsReview") is not True:
+                missing += 1
+        elif (
+            status != "MEASURED"
+            or type(error) not in (float, int)
+            or not math.isfinite(error)
+            or error < 0
+        ):
             missing += 1
     for cls_name in ("IfcOpeningElement", "IfcDoor", "IfcWindow"):
         for product in ifc_model.by_type(cls_name):
             pset = util_element.get_pset(product, "Pset_LaserScanverterQA")
             if not _pset_has_valid_keys(pset, OPENING_QA_KEYS):
                 missing += 1
-    return missing
+            elif pset and pset.get("OpeningSource") in (
+                "pano_prior_only",
+                "semantic_heights_fallback",
+            ):
+                warnings.add("OPENING_REVIEW")
+    return missing, tuple(sorted(warnings))
 
 
 def _pset_has_valid_keys(pset: dict[str, Any] | None, required_keys: tuple[str, ...]) -> bool:
@@ -505,7 +531,7 @@ def audit_ifc_export(
     schema_valid = len(express_errors) == 0
 
     brep_fallback_count, curved_wall_count_ifc = _check_brep_and_axis(ifc_model)
-    missing_qa_pset_count = _check_qa_psets(ifc_model, util_element)
+    missing_qa_pset_count, warnings = _check_qa_psets(ifc_model, util_element)
     orphan_filling_count = _check_orphan_fillings(ifc_model)
     stair_void_count_ifc = _count_stair_voids(ifc_model)
     georeference_valid = _check_georeferencing(
@@ -521,11 +547,14 @@ def audit_ifc_export(
     door_expected = sum(1 for g in graphs for op in g.openings if op.kind == "door")
     window_expected = sum(1 for g in graphs for op in g.openings if op.kind == "window")
     space_expected = sum(len(g.rooms) for g in graphs)
-    expected_stair_voids = (
-        sum(len(voids) for voids in stair_voids_by_level.values())
-        if stair_voids_by_level
-        else stair_void_count_ifc
-    )
+    if stair_voids_by_level is not None:
+        expected = sum(len(voids) for voids in stair_voids_by_level.values())
+        if expected != stair_void_count_ifc:
+            geom_ok = False
+            geom_errors = (
+                *geom_errors,
+                f"Expected {expected} stair voids, found {stair_void_count_ifc}",
+            )
 
     return IFCValidationResult(
         schema_valid=schema_valid,
@@ -552,6 +581,7 @@ def audit_ifc_export(
         space_count_ifc=len(ifc_model.by_type("IfcSpace")),
         brep_fallback_count=brep_fallback_count,
         missing_qa_pset_count=missing_qa_pset_count,
+        qa_warnings=warnings,
         orphan_filling_count=orphan_filling_count,
         georeference_valid=georeference_valid,
         geometry_roundtrip_valid=geom_ok,
@@ -576,7 +606,7 @@ def audit_ifc_file_only(ifc_path: Path | str) -> IFCValidationResult:
         for stmt in logger.statements
     )
     brep_fallback_count, curved_wall_count_ifc = _check_brep_and_axis(ifc_model)
-    missing_qa_pset_count = _check_qa_psets(ifc_model, util_element)
+    missing_qa_pset_count, warnings = _check_qa_psets(ifc_model, util_element)
     orphan_filling_count = _check_orphan_fillings(ifc_model)
     stair_void_count_ifc = _count_stair_voids(ifc_model)
 
@@ -616,6 +646,7 @@ def audit_ifc_file_only(ifc_path: Path | str) -> IFCValidationResult:
         space_count_ifc=space_count,
         brep_fallback_count=brep_fallback_count,
         missing_qa_pset_count=missing_qa_pset_count,
+        qa_warnings=warnings,
         orphan_filling_count=orphan_filling_count,
         georeference_valid=site_at_origin,
     )
@@ -662,8 +693,8 @@ def render_level_qa_plot(graph: WallTopologyGraph, out_png_path: Path | str) -> 
         lw = max(1.5, wall.thickness_m * 10.0)
         ax_a.plot(xs, ys, color=color_a, linewidth=lw, solid_capstyle="round")
 
-        rmse_mm = wall.fit_rmse_m * 1000.0
-        if rmse_mm > 15.0 or wall.mean_entropy > 0.45:
+        rmse_mm = None if wall.fit_rmse_m is None else wall.fit_rmse_m * 1000.0
+        if rmse_mm is None or rmse_mm > 15.0 or wall.mean_entropy >= 0.45:
             color_b = "#e41a1c"
         elif rmse_mm > 8.0 or wall.mean_entropy > 0.30:
             color_b = "#ff7f00"
@@ -816,23 +847,16 @@ def write_qa_report(
     for opening in all_openings:
         opening_source_counts[opening.source] = opening_source_counts.get(opening.source, 0) + 1
 
-    if all_walls:
-        rmse_arr = np.array([wall.fit_rmse_m for wall in all_walls], dtype=np.float64)
-        support_arr = np.array([wall.tile_support_frac for wall in all_walls], dtype=np.float64)
-        median_rmse_m = float(np.median(rmse_arr))
-        p90_rmse_m = float(np.percentile(rmse_arr, 90.0))
-        max_rmse_m = float(np.max(rmse_arr))
-        median_support = float(np.median(support_arr))
-        min_support = float(np.min(support_arr))
-    else:
-        median_rmse_m = 0.0
-        p90_rmse_m = 0.0
-        max_rmse_m = 0.0
-        median_support = 0.0
-        min_support = 0.0
+    measured = [wall.fit_rmse_m for wall in all_walls if wall.fit_rmse_m is not None]
+    median_rmse_m = float(np.median(measured)) if measured else None
+    p90_rmse_m = float(np.percentile(measured, 90.0)) if measured else None
+    max_rmse_m = max(measured, default=None)
+    support = [wall.tile_support_frac for wall in all_walls]
+    median_support = float(np.median(support)) if support else 0.0
+    min_support = min(support, default=0.0)
 
     prior_default_count = sum(1 for wall in all_walls if wall.thickness_source == "prior_default")
-    high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy > 0.45)
+    high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy >= 0.45)
     total_room_area_m2 = float(sum(room.area_m2 for room in all_rooms))
 
     plot_paths: list[str] = []
@@ -846,6 +870,17 @@ def write_qa_report(
     summary_payload = {
         "schema_version": "1.0",
         "ifc_path": str(ifc_path),
+        "qa_warnings": validation.qa_warnings,
+        "passed": validation.passed,
+        "solvers": [
+            {
+                "level_id": g.level_id,
+                "status": g.milp_status,
+                "gap": g.milp_mip_gap,
+                "warnings": g.warnings,
+            }
+            for g in graphs
+        ],
         "elapsed_total_s": round(float(elapsed_total_s), 3),
         "peak_host_ram_mb": round(py_alloc_mb, 2),
         "peak_python_alloc_mb": round(py_alloc_mb, 2),
@@ -882,10 +917,12 @@ def write_qa_report(
         "walls": {
             "count": len(all_walls),
             "by_thickness_source": thickness_counts,
+            "rmse_unknown_wall_count": len(all_walls) - len(measured),
+            "needs_review_count": sum(w.needs_review for w in all_walls),
             "fit_rmse_mm": {
-                "median": round(median_rmse_m * 1000.0, 3),
-                "p90": round(p90_rmse_m * 1000.0, 3),
-                "max": round(max_rmse_m * 1000.0, 3),
+                "median": None if median_rmse_m is None else round(median_rmse_m * 1000.0, 3),
+                "p90": None if p90_rmse_m is None else round(p90_rmse_m * 1000.0, 3),
+                "max": None if max_rmse_m is None else round(max_rmse_m * 1000.0, 3),
             },
             "tile_support_frac": {
                 "median": round(median_support, 4),
@@ -920,6 +957,8 @@ def write_qa_report(
     md_lines: list[str] = [
         "# LaserScanverter IFC4 QA Report",
         "",
+        f"- QA warnings: {', '.join(validation.qa_warnings) or 'none'}",
+        f"- Walls with measured fit error: {len(measured)} / {len(all_walls)}",
         f"- IFC Path: `{ifc_path}`",
         f"- Elapsed: `{elapsed_total_s:.2f} s`",
         f"- Peak Python Alloc (`tracemalloc`): `{py_alloc_mb:.2f} MB`",
@@ -960,16 +999,14 @@ def write_qa_report(
     flagged_walls = 0
     for graph in graphs:
         for wall in graph.walls:
-            rmse_mm = wall.fit_rmse_m * 1000.0
-            if (
-                wall.thickness_source == "prior_default"
-                or rmse_mm > 15.0
-                or wall.mean_entropy > 0.45
-            ):
+            if wall.needs_review:
+                rmse_text = (
+                    "UNMEASURED" if wall.fit_rmse_m is None else f"{wall.fit_rmse_m * 1000:.2f}"
+                )
                 flagged_walls += 1
                 md_lines.append(
                     f"| {graph.label} | {wall.wall_id} | {wall.thickness_source} | "
-                    f"{rmse_mm:.2f} | {wall.mean_entropy:.3f} | {wall.tile_support_frac:.3f} |"
+                    f"{rmse_text} | {wall.mean_entropy:.3f} | {wall.tile_support_frac:.3f} |"
                 )
     if flagged_walls == 0:
         md_lines.append("| - | None | - | - | - | - |")

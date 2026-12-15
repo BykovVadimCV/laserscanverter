@@ -68,7 +68,7 @@ def _make_wall(
     arc_center_xy: tuple[float, float] | None = None,
     arc_radius_m: float | None = None,
     arc_ccw: bool | None = None,
-    fit_rmse_m: float = 0.004,
+    fit_rmse_m: float | None = 0.004,
     mean_entropy: float = 0.12,
 ) -> WallSegment:
     return WallSegment(

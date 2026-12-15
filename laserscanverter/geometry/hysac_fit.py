@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TypedDict
 
 import numpy as np
 from scipy import ndimage, optimize, signal
@@ -23,6 +24,42 @@ from laserscanverter.geometry.density_gate import (
     evaluate_adaptive_wall_tiles,
 )
 from laserscanverter.preprocess.level_isolation import query_level_heights
+
+
+class _RawFace(TypedDict):
+    p1_xy: tuple[float, float]
+    p2_xy: tuple[float, float]
+    normal_xy: tuple[float, float]
+    z_min_m: float
+    z_max_m: float
+    inlier_voxel_count: int
+    fit_rmse_m: float
+    semantic_wall_prob: float
+
+
+class _DraftCenterline(_RawFace):
+    thickness_m: float
+    thickness_source: ThicknessSource
+    tile_support_frac: float
+    source_face_ids: tuple[int, ...]
+
+
+class _TwinGroup(TypedDict):
+    anchor_p1: np.ndarray
+    u_vec: np.ndarray
+    n_vec: np.ndarray
+    side_a_s: list[tuple[float, float]]
+    side_b_s: list[tuple[float, float]]
+    u_min: float
+    u_max: float
+    source_ids: list[int]
+    tile_support_frac: float
+    voxel_count: int
+    rmse_num: float
+    sem_num: float
+    w_sum: float
+    z_min_m: float
+    z_max_m: float
 
 
 @dataclass(frozen=True)
@@ -411,7 +448,7 @@ def _is_valid_twin_pair(
 
 
 def _pair_twin_faces(
-    raw_faces: list[dict[str, object]],
+    raw_faces: list[_RawFace],
     semantic_bev: SemanticBEVBundle,
     config: HysacConfig,
 ) -> dict[int, int]:
@@ -487,22 +524,22 @@ def _axial_circular_mean_normal(normals_xy: np.ndarray, fallback: np.ndarray) ->
 
 
 def _merge_collinear_raw_faces(
-    raw_faces: list[dict[str, object]],
+    raw_faces: list[_RawFace],
     semantic_bev: SemanticBEVBundle,
     config: HysacConfig,
-) -> list[dict[str, object]]:
+) -> list[_RawFace]:
     """Deduplicate same-plane fragments and bridge collinear gaps across semantic openings."""
     if len(raw_faces) <= 1:
         return list(raw_faces)
 
     cos_snap = math.cos(math.radians(config.snap_max_angle_deg))
-    work: list[dict[str, object]] = sorted(
+    work: list[_RawFace] = sorted(
         raw_faces,
         key=lambda f: (
-            -int(f["inlier_voxel_count"]),  # type: ignore[arg-type]
+            -int(f["inlier_voxel_count"]),
             -math.hypot(
-                float(f["p2_xy"][0]) - float(f["p1_xy"][0]),  # type: ignore[index]
-                float(f["p2_xy"][1]) - float(f["p1_xy"][1]),  # type: ignore[index]
+                float(f["p2_xy"][0]) - float(f["p1_xy"][0]),
+                float(f["p2_xy"][1]) - float(f["p1_xy"][1]),
             ),
         ),
     )
@@ -510,13 +547,13 @@ def _merge_collinear_raw_faces(
     changed = True
     while changed and len(work) > 1:
         changed = False
-        merged_pass: list[dict[str, object]] = []
+        merged_pass: list[_RawFace] = []
         consumed: set[int] = set()
 
         for i in range(len(work)):
             if i in consumed:
                 continue
-            cur = dict(work[i])
+            cur = work[i].copy()
             consumed.add(i)
 
             for j in range(i + 1, len(work)):
@@ -534,8 +571,8 @@ def _merge_collinear_raw_faces(
                 if abs(dot_n) < cos_snap:
                     continue
 
-                cnt_a = max(int(cur["inlier_voxel_count"]), 1)  # type: ignore[arg-type]
-                cnt_b = max(int(other["inlier_voxel_count"]), 1)  # type: ignore[arg-type]
+                cnt_a = max(int(cur["inlier_voxel_count"]), 1)
+                cnt_b = max(int(other["inlier_voxel_count"]), 1)
                 n_b_aligned = n_b if dot_n >= 0.0 else -n_b
                 n_comb = cnt_a * n_a + cnt_b * n_b_aligned
                 n_norm = max(float(np.hypot(n_comb[0], n_comb[1])), 1e-12)
@@ -608,17 +645,17 @@ def _merge_collinear_raw_faces(
                 len_min = max(min(ua_hi - ua_lo, ub_hi - ub_lo), 1e-6)
                 new_cnt = max(cnt_a, cnt_b) if overlap > 0.5 * len_min else (cnt_a + cnt_b)
                 w_tot = float(cnt_a + cnt_b)
-                rmse_a = float(cur["fit_rmse_m"])  # type: ignore[arg-type]
-                rmse_b = float(other["fit_rmse_m"])  # type: ignore[arg-type]
-                p_a = float(cur["semantic_wall_prob"])  # type: ignore[arg-type]
-                p_b = float(other["semantic_wall_prob"])  # type: ignore[arg-type]
+                rmse_a = float(cur["fit_rmse_m"])
+                rmse_b = float(other["fit_rmse_m"])
+                p_a = float(cur["semantic_wall_prob"])
+                p_b = float(other["semantic_wall_prob"])
 
                 cur = {
                     "p1_xy": (float(new_p1[0]), float(new_p1[1])),
                     "p2_xy": (float(new_p2[0]), float(new_p2[1])),
                     "normal_xy": (float(oriented_n[0]), float(oriented_n[1])),
-                    "z_min_m": min(float(cur["z_min_m"]), float(other["z_min_m"])),  # type: ignore[arg-type]
-                    "z_max_m": max(float(cur["z_max_m"]), float(other["z_max_m"])),  # type: ignore[arg-type]
+                    "z_min_m": min(float(cur["z_min_m"]), float(other["z_min_m"])),
+                    "z_max_m": max(float(cur["z_max_m"]), float(other["z_max_m"])),
                     "inlier_voxel_count": new_cnt,
                     "fit_rmse_m": (cnt_a * rmse_a + cnt_b * rmse_b) / w_tot,
                     "semantic_wall_prob": (cnt_a * p_a + cnt_b * p_b) / w_tot,
@@ -750,7 +787,7 @@ def extract_hysac_wall_faces(
     # 1. Non-Manhattan 180-deg circular azimuth histogram.
     angles_deg = np.degrees(np.arctan2(sel_n_xy[:, 1], sel_n_xy[:, 0])) % 180.0
     hist, _ = np.histogram(angles_deg, bins=180, range=(0.0, 180.0))
-    smooth_hist = ndimage.gaussian_filter1d(
+    smooth_hist: np.ndarray = ndimage.gaussian_filter1d(
         hist.astype(np.float64), sigma=cfg.angle_hist_sigma_deg, mode="wrap"
     )
     # Circular peak detection by tiling 3 periods.
@@ -768,7 +805,7 @@ def extract_hysac_wall_faces(
     best_cluster = np.argmin(ang_diff, axis=1)
     best_diff = ang_diff[np.arange(len(angles_deg)), best_cluster]
 
-    raw_faces: list[dict[str, object]] = []
+    raw_faces: list[_RawFace] = []
     struct_8 = np.ones((3, 3), dtype=int)
 
     for c_idx, deg_center in enumerate(peak_angles):
@@ -829,7 +866,9 @@ def extract_hysac_wall_faces(
                 n_bins = max(5, int(math.ceil((s_max - s_min) / cfg.kde_bin_m)))
                 s_hist, _ = np.histogram(offsets, bins=n_bins, range=(s_min, s_max))
                 sigma_bins = cfg.kde_sigma_m / cfg.kde_bin_m
-                s_kde = ndimage.gaussian_filter1d(s_hist.astype(np.float64), sigma=sigma_bins)
+                s_kde: np.ndarray = ndimage.gaussian_filter1d(
+                    s_hist.astype(np.float64), sigma=sigma_bins
+                )
                 kde_max = float(s_kde.max())
                 if kde_max <= 0.0:
                     break
@@ -941,9 +980,9 @@ def extract_hysac_wall_faces(
     specs = [
         WallPlaneSpec(
             wall_id=idx,
-            p1_xy=f["p1_xy"],  # type: ignore[arg-type]
-            p2_xy=f["p2_xy"],  # type: ignore[arg-type]
-            normal_xy=f["normal_xy"],  # type: ignore[arg-type]
+            p1_xy=f["p1_xy"],
+            p2_xy=f["p2_xy"],
+            normal_xy=f["normal_xy"],
             band_half_m=0.05,
         )
         for idx, f in enumerate(raw_faces)
@@ -986,14 +1025,14 @@ def extract_hysac_wall_faces(
         )
         raw_supports.append(support_frac)
 
-    kept_raw_faces: list[dict[str, object]] = []
+    kept_raw_faces: list[_RawFace] = []
     kept_supports: list[float] = []
     for idx, f in enumerate(raw_faces):
         support_frac = raw_supports[idx]
         p1_f = np.array(f["p1_xy"], dtype=np.float64)
         p2_f = np.array(f["p2_xy"], dtype=np.float64)
-        z_min_f = float(f["z_min_m"])  # type: ignore[arg-type]
-        z_max_f = float(f["z_max_m"])  # type: ignore[arg-type]
+        z_min_f = float(f["z_min_m"])
+        z_max_f = float(f["z_max_m"])
         n_f = np.array(f["normal_xy"], dtype=np.float64)
         n_f_norm = max(float(np.hypot(n_f[0], n_f[1])), 1e-12)
         n_f = n_f / n_f_norm
@@ -1012,7 +1051,7 @@ def extract_hysac_wall_faces(
             and z_max_f < local_z_ceil - cfg.floating_face_ceil_margin_m
         ):
             continue
-        if float(f["semantic_wall_prob"]) < cfg.semantic_prob_min:  # type: ignore[arg-type]
+        if float(f["semantic_wall_prob"]) < cfg.semantic_prob_min:
             span_f = float(np.hypot(*(p2_f - p1_f)))
             ts_q = np.linspace(0.0, 1.0, 5)[:, None]
             q_xy = (1.0 - ts_q) * p1_f[None, :] + ts_q * p2_f[None, :]
@@ -1024,7 +1063,7 @@ def extract_hysac_wall_faces(
                 span_f >= cfg.ceil_rescue_min_length_m
                 and (z_max_f - z_min_f) >= cfg.ceil_rescue_min_height_m
                 and z_max_f >= ceil_ref - cfg.ceil_rescue_top_band_m
-                and float(f["fit_rmse_m"]) <= cfg.ceil_rescue_max_rmse_m  # type: ignore[arg-type]
+                and float(f["fit_rmse_m"]) <= cfg.ceil_rescue_max_rmse_m
                 and support_frac >= cfg.ceil_rescue_min_tile_support
             ):
                 continue
@@ -1040,9 +1079,9 @@ def extract_hysac_wall_faces(
         candidates.append(
             WallFaceCandidate(
                 face_id=idx,
-                p1_xy=f["p1_xy"],  # type: ignore[arg-type]
-                p2_xy=f["p2_xy"],  # type: ignore[arg-type]
-                normal_xy=f["normal_xy"],  # type: ignore[arg-type]
+                p1_xy=f["p1_xy"],
+                p2_xy=f["p2_xy"],
+                normal_xy=f["normal_xy"],
                 z_min_m=float(f["z_min_m"]),
                 z_max_m=float(f["z_max_m"]),
                 inlier_voxel_count=int(f["inlier_voxel_count"]),
@@ -1323,13 +1362,13 @@ def fit_curved_bay_arcs(
 
         t_start = float(thetas[(max_gap_idx + 1) % len(thetas)])
         t_end = t_start + sweep_rad
-        p1 = (cx + radius * math.cos(t_start), cy + radius * math.sin(t_start))
-        p2 = (cx + radius * math.cos(t_end), cy + radius * math.sin(t_end))
+        arc_p1 = (cx + radius * math.cos(t_start), cy + radius * math.sin(t_start))
+        arc_p2 = (cx + radius * math.cos(t_end), cy + radius * math.sin(t_end))
         arcs.append(
             CurvedBayArc(
                 arc_id=len(arcs),
-                p1_xy=p1,
-                p2_xy=p2,
+                p1_xy=arc_p1,
+                p2_xy=arc_p2,
                 center_xy=(cx, cy),
                 radius_m=radius,
                 ccw=True,
@@ -1434,7 +1473,7 @@ def consolidate_wall_centerlines(
             primary_pairs.append((fi, fj))
 
     # Build twin groups and perform 1-to-many twin absorption of remaining co-planar faces.
-    twin_groups: list[dict[str, object]] = []
+    twin_groups: list[_TwinGroup] = []
     for anchor, partner in primary_pairs:
         p1_a = np.array(anchor.p1_xy, dtype=np.float64)
         p2_a = np.array(anchor.p2_xy, dtype=np.float64)
@@ -1490,27 +1529,27 @@ def consolidate_wall_centerlines(
             best_sc = 0.0
 
             for g_idx, group in enumerate(twin_groups):
-                g_n = group["n_vec"]  # type: ignore[assignment]
-                if abs(float(np.dot(n_c, g_n))) < cos_twin:  # type: ignore[arg-type]
+                g_n = group["n_vec"]
+                if abs(float(np.dot(n_c, g_n))) < cos_twin:
                     continue
-                g_p1 = group["anchor_p1"]  # type: ignore[assignment]
-                g_u = group["u_vec"]  # type: ignore[assignment]
-                side_a = group["side_a_s"]  # type: ignore[assignment]
-                side_b = group["side_b_s"]  # type: ignore[assignment]
-                s_a = sum(s * w for s, w in side_a) / max(sum(w for _, w in side_a), 1e-6)  # type: ignore[attr-defined]
-                s_b = sum(s * w for s, w in side_b) / max(sum(w for _, w in side_b), 1e-6)  # type: ignore[attr-defined]
-                s_c = float(np.dot(mid_c - g_p1, g_n))  # type: ignore[operator]
+                g_p1 = group["anchor_p1"]
+                g_u = group["u_vec"]
+                side_a = group["side_a_s"]
+                side_b = group["side_b_s"]
+                s_a = sum(s * w for s, w in side_a) / max(sum(w for _, w in side_a), 1e-6)
+                s_b = sum(s * w for s, w in side_b) / max(sum(w for _, w in side_b), 1e-6)
+                s_c = float(np.dot(mid_c - g_p1, g_n))
                 err_a = abs(s_c - s_a)
                 err_b = abs(s_c - s_b)
                 side_err = min(err_a, err_b)
                 if side_err > cfg.twin_absorb_perp_tol_m:
                     continue
 
-                uc_a = float(np.dot(p1_c - g_p1, g_u))  # type: ignore[operator]
-                uc_b = float(np.dot(p2_c - g_p1, g_u))  # type: ignore[operator]
+                uc_a = float(np.dot(p1_c - g_p1, g_u))
+                uc_b = float(np.dot(p2_c - g_p1, g_u))
                 uc_lo, uc_hi = min(uc_a, uc_b), max(uc_a, uc_b)
-                g_umin = float(group["u_min"])  # type: ignore[arg-type]
-                g_umax = float(group["u_max"])  # type: ignore[arg-type]
+                g_umin = float(group["u_min"])
+                g_umax = float(group["u_max"])
                 ov = min(g_umax, uc_hi) - max(g_umin, uc_lo)
                 gap = max(0.0, -ov)
 
@@ -1526,13 +1565,13 @@ def consolidate_wall_centerlines(
                         pad = min(0.05, 0.15 * gap)
                         u_probes = np.linspace(u_gap_lo + pad, u_gap_hi - pad, n_probe)
                         xy_probes = (
-                            g_p1[None, :]  # type: ignore[index]
-                            + u_probes[:, None] * g_u[None, :]  # type: ignore[index]
-                            + s_plane * g_n[None, :]  # type: ignore[index]
+                            g_p1[None, :]
+                            + u_probes[:, None] * g_u[None, :]
+                            + s_plane * g_n[None, :]
                         )
                         p_open = _sample_bev_prob_strip_max(
                             xy_probes,
-                            g_n,  # type: ignore[arg-type]
+                            g_n,
                             semantic_bev,
                             (3, 4, 5),
                             cfg.opening_bridge_strip_half_m,
@@ -1554,42 +1593,42 @@ def consolidate_wall_centerlines(
                 used_ids.add(cand.face_id)
                 group = twin_groups[best_group_idx]
                 c_span = max(_face_span(cand), 1e-3)
-                side_list = group["side_a_s" if best_side == "a" else "side_b_s"]  # type: ignore[assignment]
-                side_list.append((best_sc, c_span))  # type: ignore[attr-defined]
-                group["u_min"] = min(float(group["u_min"]), best_uc1)  # type: ignore[arg-type]
-                group["u_max"] = max(float(group["u_max"]), best_uc2)  # type: ignore[arg-type]
-                group["source_ids"].append(cand.face_id)  # type: ignore[attr-defined]
+                side_list = group["side_a_s"] if best_side == "a" else group["side_b_s"]
+                side_list.append((best_sc, c_span))
+                group["u_min"] = min(float(group["u_min"]), best_uc1)
+                group["u_max"] = max(float(group["u_max"]), best_uc2)
+                group["source_ids"].append(cand.face_id)
                 group["tile_support_frac"] = max(
-                    float(group["tile_support_frac"]),  # type: ignore[arg-type]
+                    float(group["tile_support_frac"]),
                     cand.tile_support_frac,
                 )
-                group["voxel_count"] = int(group["voxel_count"]) + cand.inlier_voxel_count  # type: ignore[arg-type]
+                group["voxel_count"] = int(group["voxel_count"]) + cand.inlier_voxel_count
                 wc = float(max(cand.inlier_voxel_count, 1))
-                group["rmse_num"] = float(group["rmse_num"]) + cand.fit_rmse_m * wc  # type: ignore[arg-type]
-                group["sem_num"] = float(group["sem_num"]) + cand.semantic_wall_prob * wc  # type: ignore[arg-type]
-                group["w_sum"] = float(group["w_sum"]) + wc  # type: ignore[arg-type]
-                group["z_min_m"] = min(float(group["z_min_m"]), cand.z_min_m)  # type: ignore[arg-type]
-                group["z_max_m"] = max(float(group["z_max_m"]), cand.z_max_m)  # type: ignore[arg-type]
+                group["rmse_num"] = float(group["rmse_num"]) + cand.fit_rmse_m * wc
+                group["sem_num"] = float(group["sem_num"]) + cand.semantic_wall_prob * wc
+                group["w_sum"] = float(group["w_sum"]) + wc
+                group["z_min_m"] = min(float(group["z_min_m"]), cand.z_min_m)
+                group["z_max_m"] = max(float(group["z_max_m"]), cand.z_max_m)
                 absorbed = True
 
-    draft_centerlines: list[dict[str, object]] = []
+    draft_centerlines: list[_DraftCenterline] = []
     for group in twin_groups:
-        g_p1 = group["anchor_p1"]  # type: ignore[assignment]
-        g_u = group["u_vec"]  # type: ignore[assignment]
-        g_n = group["n_vec"]  # type: ignore[assignment]
-        side_a = group["side_a_s"]  # type: ignore[assignment]
-        side_b = group["side_b_s"]  # type: ignore[assignment]
-        s_a = sum(s * w for s, w in side_a) / max(sum(w for _, w in side_a), 1e-6)  # type: ignore[attr-defined]
-        s_b = sum(s * w for s, w in side_b) / max(sum(w for _, w in side_b), 1e-6)  # type: ignore[attr-defined]
+        g_p1 = group["anchor_p1"]
+        g_u = group["u_vec"]
+        g_n = group["n_vec"]
+        side_a = group["side_a_s"]
+        side_b = group["side_b_s"]
+        s_a = sum(s * w for s, w in side_a) / max(sum(w for _, w in side_a), 1e-6)
+        s_b = sum(s * w for s, w in side_b) / max(sum(w for _, w in side_b), 1e-6)
         thickness = max(abs(s_b - s_a), cfg.twin_min_sep_m)
-        shift = 0.5 * (s_a + s_b) * g_n  # type: ignore[operator]
-        c1 = g_p1 + float(group["u_min"]) * g_u + shift  # type: ignore[operator,arg-type]
-        c2 = g_p1 + float(group["u_max"]) * g_u + shift  # type: ignore[operator,arg-type]
+        shift = 0.5 * (s_a + s_b) * g_n
+        c1 = g_p1 + float(group["u_min"]) * g_u + shift
+        c2 = g_p1 + float(group["u_max"]) * g_u + shift
         span = c2 - c1
         span_len = max(float(np.hypot(span[0], span[1])), 1e-6)
         u_dir = span / span_len
         n_left = np.array([-u_dir[1], u_dir[0]], dtype=np.float64)
-        w_sum = max(float(group["w_sum"]), 1.0)  # type: ignore[arg-type]
+        w_sum = max(float(group["w_sum"]), 1.0)
         draft_centerlines.append(
             {
                 "p1_xy": (float(c1[0]), float(c1[1])),
@@ -1597,13 +1636,13 @@ def consolidate_wall_centerlines(
                 "normal_xy": (float(n_left[0]), float(n_left[1])),
                 "thickness_m": thickness,
                 "thickness_source": "twin_face_measured",
-                "z_min_m": float(group["z_min_m"]),  # type: ignore[arg-type]
-                "z_max_m": float(group["z_max_m"]),  # type: ignore[arg-type]
-                "tile_support_frac": float(group["tile_support_frac"]),  # type: ignore[arg-type]
-                "fit_rmse_m": float(group["rmse_num"]) / w_sum,  # type: ignore[arg-type]
-                "inlier_voxel_count": int(group["voxel_count"]),  # type: ignore[arg-type]
-                "semantic_wall_prob": float(group["sem_num"]) / w_sum,  # type: ignore[arg-type]
-                "source_face_ids": tuple(sorted(set(group["source_ids"]))),  # type: ignore[arg-type]
+                "z_min_m": float(group["z_min_m"]),
+                "z_max_m": float(group["z_max_m"]),
+                "tile_support_frac": float(group["tile_support_frac"]),
+                "fit_rmse_m": float(group["rmse_num"]) / w_sum,
+                "inlier_voxel_count": int(group["voxel_count"]),
+                "semantic_wall_prob": float(group["sem_num"]) / w_sum,
+                "source_face_ids": tuple(sorted(set(group["source_ids"]))),
             }
         )
 
@@ -1704,33 +1743,33 @@ def consolidate_wall_centerlines(
     cos_merge = math.cos(math.radians(cfg.centerline_merge_max_angle_deg))
     cos_collinear = math.cos(math.radians(cfg.centerline_collinear_max_angle_deg))
 
-    def _cl_span(d: dict[str, object]) -> float:
-        p1_d = d["p1_xy"]  # type: ignore[index]
-        p2_d = d["p2_xy"]  # type: ignore[index]
+    def _cl_span(d: _DraftCenterline) -> float:
+        p1_d = d["p1_xy"]
+        p2_d = d["p2_xy"]
         return math.hypot(
-            float(p2_d[0]) - float(p1_d[0]),  # type: ignore[index]
-            float(p2_d[1]) - float(p1_d[1]),  # type: ignore[index]
+            float(p2_d[0]) - float(p1_d[0]),
+            float(p2_d[1]) - float(p1_d[1]),
         )
 
-    def _cl_overlap_key(d: dict[str, object]) -> tuple[int, float, float, int]:
+    def _cl_overlap_key(d: _DraftCenterline) -> tuple[int, float, float, int]:
         return (
             -src_priority.get(str(d["thickness_source"]), 0),
-            -float(d["tile_support_frac"]),  # type: ignore[arg-type]
+            -float(d["tile_support_frac"]),
             -_cl_span(d),
-            -int(d["inlier_voxel_count"]),  # type: ignore[arg-type]
+            -int(d["inlier_voxel_count"]),
         )
 
-    def _cl_collinear_key(d: dict[str, object]) -> tuple[float, float, int, int]:
+    def _cl_collinear_key(d: _DraftCenterline) -> tuple[float, float, int, int]:
         return (
             -_cl_span(d),
-            -float(d["tile_support_frac"]),  # type: ignore[arg-type]
+            -float(d["tile_support_frac"]),
             -src_priority.get(str(d["thickness_source"]), 0),
-            -int(d["inlier_voxel_count"]),  # type: ignore[arg-type]
+            -int(d["inlier_voxel_count"]),
         )
 
     def _merge_cl_into(
-        cur: dict[str, object],
-        other: dict[str, object],
+        cur: _DraftCenterline,
+        other: _DraftCenterline,
         *,
         p1_a: np.ndarray,
         u_a: np.ndarray,
@@ -1749,11 +1788,11 @@ def consolidate_wall_centerlines(
         ext_u = ext_span / ext_len
         ext_n = np.array([-ext_u[1], ext_u[0]], dtype=np.float64)
 
-        cnt_a = int(cur["inlier_voxel_count"])  # type: ignore[arg-type]
-        cnt_b = int(other["inlier_voxel_count"])  # type: ignore[arg-type]
+        cnt_a = int(cur["inlier_voxel_count"])
+        cnt_b = int(other["inlier_voxel_count"])
         cnt_sum = max(cnt_a + cnt_b, 1)
-        sf_a = float(cur["tile_support_frac"])  # type: ignore[arg-type]
-        sf_b = float(other["tile_support_frac"])  # type: ignore[arg-type]
+        sf_a = float(cur["tile_support_frac"])
+        sf_b = float(other["tile_support_frac"])
         merged_sf = (
             max(sf_a, sf_b)
             if used_overlap
@@ -1763,33 +1802,32 @@ def consolidate_wall_centerlines(
         cur["p1_xy"] = (float(ext_p1[0]), float(ext_p1[1]))
         cur["p2_xy"] = (float(ext_p2[0]), float(ext_p2[1]))
         cur["normal_xy"] = (float(ext_n[0]), float(ext_n[1]))
-        cur["z_min_m"] = min(float(cur["z_min_m"]), float(other["z_min_m"]))  # type: ignore[arg-type]
-        cur["z_max_m"] = max(float(cur["z_max_m"]), float(other["z_max_m"]))  # type: ignore[arg-type]
+        cur["z_min_m"] = min(float(cur["z_min_m"]), float(other["z_min_m"]))
+        cur["z_max_m"] = max(float(cur["z_max_m"]), float(other["z_max_m"]))
         cur["tile_support_frac"] = merged_sf
         cur["fit_rmse_m"] = (
-            float(cur["fit_rmse_m"]) * cnt_a + float(other["fit_rmse_m"]) * cnt_b  # type: ignore[arg-type]
+            float(cur["fit_rmse_m"]) * cnt_a + float(other["fit_rmse_m"]) * cnt_b
         ) / cnt_sum
         cur["inlier_voxel_count"] = cnt_a + cnt_b
         cur["semantic_wall_prob"] = (
-            float(cur["semantic_wall_prob"]) * len_a  # type: ignore[arg-type]
-            + float(other["semantic_wall_prob"]) * len_b  # type: ignore[arg-type]
+            float(cur["semantic_wall_prob"]) * len_a + float(other["semantic_wall_prob"]) * len_b
         ) / max(len_a + len_b, 1e-6)
         cur["source_face_ids"] = tuple(
-            sorted(set(cur["source_face_ids"]) | set(other["source_face_ids"]))  # type: ignore[arg-type]
+            sorted(set(cur["source_face_ids"]) | set(other["source_face_ids"]))
         )
 
-    kept: list[dict[str, object]] = [dict(d) for d in draft_centerlines]
+    kept: list[_DraftCenterline] = [d.copy() for d in draft_centerlines]
     for _ in range(8):
         changed = False
 
         # Pass 3a: Overlapping parallel deduplication anchored by thickness priority & support.
         kept.sort(key=_cl_overlap_key)
         consumed_a = [False] * len(kept)
-        pass_a: list[dict[str, object]] = []
-        for idx_a, anchor in enumerate(kept):
+        pass_a: list[_DraftCenterline] = []
+        for idx_a, draft in enumerate(kept):
             if consumed_a[idx_a]:
                 continue
-            cur = dict(anchor)
+            cur = draft.copy()
             for idx_b in range(idx_a + 1, len(kept)):
                 if consumed_a[idx_b]:
                     continue
@@ -1816,8 +1854,8 @@ def consolidate_wall_centerlines(
                 ub1 = float(np.dot(p1_b - p1_a, u_a))
                 ub2 = float(np.dot(p2_b - p1_a, u_a))
                 ov = min(len_a, max(ub1, ub2)) - max(0.0, min(ub1, ub2))
-                t_a = float(cur["thickness_m"])  # type: ignore[arg-type]
-                t_b = float(other["thickness_m"])  # type: ignore[arg-type]
+                t_a = float(cur["thickness_m"])
+                t_b = float(other["thickness_m"])
                 sep_limit = min(cfg.centerline_dedup_max_sep_m, 0.5 * (t_a + t_b) + 0.04)
                 if sep < sep_limit and ov >= cfg.centerline_dedup_min_overlap_m:
                     _merge_cl_into(
@@ -1839,11 +1877,11 @@ def consolidate_wall_centerlines(
         # Pass 3b: Non-overlapping collinear gap merging anchored by longest primary span.
         kept.sort(key=_cl_collinear_key)
         consumed_b = [False] * len(kept)
-        pass_b: list[dict[str, object]] = []
-        for idx_a, anchor in enumerate(kept):
+        pass_b: list[_DraftCenterline] = []
+        for idx_a, draft in enumerate(kept):
             if consumed_b[idx_a]:
                 continue
-            cur = dict(anchor)
+            cur = draft.copy()
             for idx_b in range(idx_a + 1, len(kept)):
                 if consumed_b[idx_b]:
                     continue
@@ -1880,8 +1918,8 @@ def consolidate_wall_centerlines(
                     abs(float(np.dot(p1_b - p1_a, n_a))),
                     abs(float(np.dot(p2_b - p1_a, n_a))),
                 )
-                t_a = float(cur["thickness_m"])  # type: ignore[arg-type]
-                t_b = float(other["thickness_m"])  # type: ignore[arg-type]
+                t_a = float(cur["thickness_m"])
+                t_b = float(other["thickness_m"])
                 collinear_perp_limit = min(
                     cfg.centerline_merge_max_perp_m, 0.5 * abs(t_a - t_b) + 0.06
                 )
@@ -1935,20 +1973,20 @@ def consolidate_wall_centerlines(
     return tuple(
         WallCenterline(
             centerline_id=idx,
-            p1_xy=k["p1_xy"],  # type: ignore[arg-type]
-            p2_xy=k["p2_xy"],  # type: ignore[arg-type]
-            normal_xy=k["normal_xy"],  # type: ignore[arg-type]
-            thickness_m=float(k["thickness_m"]),  # type: ignore[arg-type]
-            left_face_offset_m=0.5 * float(k["thickness_m"]),  # type: ignore[arg-type]
-            right_face_offset_m=-0.5 * float(k["thickness_m"]),  # type: ignore[arg-type]
-            thickness_source=k["thickness_source"],  # type: ignore[arg-type]
-            z_min_m=float(k["z_min_m"]),  # type: ignore[arg-type]
-            z_max_m=float(k["z_max_m"]),  # type: ignore[arg-type]
-            tile_support_frac=float(k["tile_support_frac"]),  # type: ignore[arg-type]
-            fit_rmse_m=float(k["fit_rmse_m"]),  # type: ignore[arg-type]
-            inlier_voxel_count=int(k["inlier_voxel_count"]),  # type: ignore[arg-type]
-            semantic_wall_prob=float(k["semantic_wall_prob"]),  # type: ignore[arg-type]
-            source_face_ids=tuple(k["source_face_ids"]),  # type: ignore[arg-type]
+            p1_xy=k["p1_xy"],
+            p2_xy=k["p2_xy"],
+            normal_xy=k["normal_xy"],
+            thickness_m=float(k["thickness_m"]),
+            left_face_offset_m=0.5 * float(k["thickness_m"]),
+            right_face_offset_m=-0.5 * float(k["thickness_m"]),
+            thickness_source=k["thickness_source"],
+            z_min_m=float(k["z_min_m"]),
+            z_max_m=float(k["z_max_m"]),
+            tile_support_frac=float(k["tile_support_frac"]),
+            fit_rmse_m=float(k["fit_rmse_m"]),
+            inlier_voxel_count=int(k["inlier_voxel_count"]),
+            semantic_wall_prob=float(k["semantic_wall_prob"]),
+            source_face_ids=tuple(k["source_face_ids"]),
         )
         for idx, k in enumerate(kept)
     )

@@ -428,6 +428,9 @@ def test_t2_u4_reflection_aperture_corridor_and_bypass(tmp_path: Path) -> None:
     assert precision >= 0.98, f"mirror precision {precision:.3f} < 0.98 (fp={fp})"
     assert recall >= 0.80, f"mirror recall {recall:.3f} < 0.80 (fn={fn})"
     assert fp == 0
+    kept = rfilter.filter_real_points(chunk)
+    np.testing.assert_array_equal(kept.xyz[: len(real_pts)], real_pts)
+    assert len(kept.xyz) == len(scene_pts) - tp
 
     # Experiment 5B: Symmetric corridor with floor-touching doorway + asymmetric desk -> 0 FP.
     corr_origin = np.array([2.0, 2.0, 1.4], dtype=np.float64)
@@ -1029,3 +1032,33 @@ def test_t2_r3_real_scan_kzn_eclair() -> None:
     assert vf.normal_audit.median_pca_angle_deg < 10.0
     assert len(levels) >= 1
     assert peak_bytes > 0
+
+
+@pytest.mark.parametrize("mask", [[], [False] * 4, [True, False, False, True], [True] * 4])
+def test_reflection_retains_aligned_independent_rows(mask, monkeypatch):
+    n = len(mask)
+    values = np.arange(n * 3).reshape(n, 3)
+    chunk = PointChunk(
+        7,
+        12,
+        values.copy(),
+        values.copy(),
+        values[:, 0].copy(),
+        values.copy(),
+        values[:, :2].copy(),
+    )
+    filt = StreamingReflectionFilter(np.zeros(3), station_id=7)
+    flags = np.array(mask, dtype=bool)
+
+    def classify(source):
+        assert source is chunk
+        return flags
+
+    monkeypatch.setattr(filt, "filter_chunk", classify)
+    result = filt.filter_real_points(chunk)
+    assert (result.station_id, result.chunk_index) == (7, 12)
+    for key in ("xyz", "normals", "intensity", "rgb", "row_col"):
+        source = getattr(chunk, key)
+        expected = source[~flags]
+        source.fill(-1)
+        np.testing.assert_array_equal(getattr(result, key), expected)

@@ -531,7 +531,7 @@ def rasterize_level_bev(
         pixel_m=pixel_m,
         local_origin_shift=stream.manifest.coord_frame.local_origin_shift,
     )
-    for chunk in stream.iter_all_chunks(reuse_buffers=True):
+    for chunk in stream.iter_all_chunks(need_normals=bool(reflection_filters), reuse_buffers=True):
         virtual_mask = None
         if reflection_filters is not None:
             stn_filter = reflection_filters.get(chunk.station_id)

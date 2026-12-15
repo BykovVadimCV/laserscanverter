@@ -7,13 +7,15 @@ import struct
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import BinaryIO
+from types import ModuleType
 
 import numpy as np
 
+google_crc32c: ModuleType | None
 try:
-    import google_crc32c
+    google_crc32c = import_module("google_crc32c")
 except ImportError:
     google_crc32c = None
 
@@ -218,7 +220,7 @@ class PagedLogicalStream:
             raise FileNotFoundError(f"E57 file not found: {file_path}")
         self.path = file_path
         self.verify_crc = verify_crc
-        self._fh: BinaryIO = open(file_path, "rb")
+        self._fh = open(file_path, "rb")
         try:
             self.header = self._read_header()
             if verify_crc == "full" and google_crc32c is None:
@@ -726,9 +728,9 @@ def _unpack_bitpack_column(
 ) -> tuple[np.ndarray, int]:
     if count == 0:
         if spec.kind == "Float":
-            dtype = np.float64 if spec.double else np.float32
+            dtype = np.dtype(np.float64 if spec.double else np.float32)
         elif spec.kind == "ScaledInteger":
-            dtype = np.float64
+            dtype = np.dtype(np.float64)
         else:
             dtype = _integer_dtype(spec.minimum, spec.maximum)
         return np.empty(0, dtype=dtype), bit_offset

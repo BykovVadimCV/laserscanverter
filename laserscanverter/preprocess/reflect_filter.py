@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import ndimage
@@ -716,6 +716,21 @@ class StreamingReflectionFilter:
                 self._virtual_counts[ap_idx] += newly_marked
 
         return virtual_mask
+
+    def filter_real_points(self, chunk: PointChunk) -> PointChunk:
+        """Detach retained rows from reusable reader buffers. True means reflected."""
+        virtual = self.filter_chunk(chunk)
+        if virtual.dtype != np.bool_ or virtual.shape != (len(chunk.xyz),):
+            raise ValueError("Expected one boolean virtual flag per point")
+        keep = ~virtual
+        return replace(
+            chunk,
+            xyz=chunk.xyz[keep],
+            normals=None if chunk.normals is None else chunk.normals[keep],
+            rgb=None if chunk.rgb is None else chunk.rgb[keep],
+            intensity=None if chunk.intensity is None else chunk.intensity[keep],
+            row_col=None if chunk.row_col is None else chunk.row_col[keep],
+        )
 
     def finalized_apertures(self) -> tuple[MirrorAperture, ...]:
         """Return apertures updated with Pass-2 virtual_point_count totals."""

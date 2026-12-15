@@ -66,7 +66,35 @@ def _build_synthetic_e57(path: Path) -> Path:
     return path
 
 
-def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(tmp_path: Path) -> None:
+def _room_graph():
+    from test_export import _make_room, _make_wall
+
+    from laserscanverter.contracts import WallTopologyGraph
+
+    corners = [(0.0, 0.0), (5.0, 0.0), (5.0, 4.0), (0.0, 4.0)]
+    graph = WallTopologyGraph(
+        schema_version="1.0",
+        level_id=0,
+        label="L1",
+        local_origin_shift=(0.0, 0.0, 0.0),
+        walls=tuple(_make_wall(i, p, corners[(i + 1) % 4]) for i, p in enumerate(corners)),
+        junctions=(),
+        openings=(),
+        rooms=(_make_room(0, "Room", corners, wall_ids=(0, 1, 2, 3)),),
+        face_candidates=(),
+        milp_status=0,
+        milp_mip_gap=0.0,
+        milp_cell_count=1,
+        milp_solve_s=0.0,
+        median_wall_rmse_m=0.004,
+        warnings=(),
+    )
+    return graph
+
+
+def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """T5-U6: CLI inspect (<50ms), convert (--debug-dir on/off), and qa catching injected BREP."""
     ifcopenshell = pytest.importorskip("ifcopenshell")
     pytest.importorskip("torch")
@@ -81,6 +109,11 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(tmp_path: Path) -> None
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert rc_inspect == 0
     assert elapsed_ms < 250.0  # generous CI headroom; typical < 10 ms
+
+    # The random checkpoint exercises inference but offers no usable room guarantee.
+    # Supply known geometry at the solver boundary for the CLI export contract.
+    graph = _room_graph()
+    monkeypatch.setattr("laserscanverter.pipeline.solve_cellplan_milp", lambda *a, **kw: graph)
 
     # 2. convert without --debug-dir
     out_default = tmp_path / "out_default"
@@ -103,6 +136,7 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(tmp_path: Path) -> None
     assert rc_conv == 0
     ifc_path = out_default / "mini_room.ifc"
     assert ifc_path.is_file()
+    assert len(ifcopenshell.open(str(ifc_path)).by_type("IfcWall")) == 4
     assert (out_default / "qa_summary.json").is_file()
     assert (out_default / "QA_REPORT.md").is_file()
     assert not (out_default / "manifest.json").exists()
@@ -253,3 +287,139 @@ def test_t5_r3_kzn_eclair_commercial_ifc4_export(tmp_path: Path) -> None:
     assert audit.missing_qa_pset_count == 0
     assert audit.geometry_roundtrip_valid, f"Geometry errors: {audit.geometry_errors}"
     assert artifact.median_wall_rmse_m <= 0.025
+
+
+@pytest.mark.parametrize(
+    ("status", "gap", "expected"),
+    [
+        (0, 0.0, ()),
+        (1, 0.02, ("SOLVER_TIME_LIMIT_FEASIBLE",)),
+        (1, 0.15, ("SOLVER_SUBOPTIMAL",)),
+        (1, None, ("SOLVER_SUBOPTIMAL",)),
+    ],
+)
+def test_solver_incumbent_status(status, gap, expected):
+    from scipy.optimize import OptimizeResult
+
+    from laserscanverter.geometry.cellplan_milp import CellPlanConfig, _solver_outcome
+
+    result = OptimizeResult(status=status, x=np.ones(2), mip_gap=gap)
+    assert _solver_outcome(result, CellPlanConfig())[1:] == (gap, expected)
+
+
+@pytest.mark.parametrize(
+    ("status", "solution"), [(1, None), (2, None), (3, None), (4, None), (0, []), (0, [np.nan])]
+)
+def test_invalid_solver_solution(status, solution):
+    from scipy.optimize import OptimizeResult
+
+    from laserscanverter.geometry.cellplan_milp import CellPlanConfig, _solver_outcome
+
+    result = OptimizeResult(status=status, x=solution, message="fixture")
+    with pytest.raises(RuntimeError, match="HiGHS"):
+        _solver_outcome(result, CellPlanConfig())
+
+
+def test_failed_publication_preserves_previous_output(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from test_export import _make_manifest
+
+    from laserscanverter.pipeline import _publish_artifact
+
+    src = tmp_path / "room.e57"
+    src.touch()
+    config = PipelineConfig(src, src, tmp_path)
+
+    def publish(graph):
+        return _publish_artifact(
+            config, (graph,), _make_manifest(), {}, [], False, time.perf_counter()
+        )
+
+    graph = _room_graph()
+    monkeypatch.setattr(
+        "laserscanverter.cli.run_pipeline", lambda _: publish(replace(graph, walls=()))
+    )
+    assert (
+        cli_main(["convert", str(src), "--checkpoint", str(src), "--out-dir", str(tmp_path)]) == 1
+    )
+    out = tmp_path / "room.ifc"
+    assert not out.exists()
+    out.write_bytes(b"previous")
+
+    def broken_export(graphs, manifest, path, **kwargs):
+        path.write_bytes(b"partial")
+        raise RuntimeError("failed export")
+
+    monkeypatch.setattr("laserscanverter.pipeline.export_ifc4_archicad", broken_export)
+    with pytest.raises(RuntimeError, match="failed export"):
+        publish(graph)
+    assert out.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".tmp_*"))
+
+
+@pytest.mark.parametrize("errors", [(0.004, 0.006, None, None), (None,) * 4])
+def test_unmeasured_rmse_and_strict_qa(tmp_path, monkeypatch, errors):
+    import json
+    from dataclasses import replace
+
+    from test_export import _make_manifest
+
+    from laserscanverter.pipeline import _publish_artifact
+
+    ifc = pytest.importorskip("ifcopenshell")
+    from ifcopenshell.util.element import get_pset
+
+    src = tmp_path / "room.e57"
+    src.touch()
+    config = PipelineConfig(src, src, tmp_path)
+    graph = _room_graph()
+    walls = tuple(replace(w, fit_rmse_m=e) for w, e in zip(graph.walls, errors, strict=True))
+    graph = replace(
+        graph, walls=walls, milp_status=1, milp_mip_gap=0.15, warnings=("SOLVER_SUBOPTIMAL",)
+    )
+    artifact = _publish_artifact(
+        config, (graph,), _make_manifest(), {}, [], False, time.perf_counter()
+    )
+    payload = json.loads(Path(artifact.qa_json_path).read_text())
+    assert payload["ifc_path"] == artifact.ifc_path
+    assert payload["walls"]["rmse_unknown_wall_count"] == errors.count(None)
+    assert payload["walls"]["fit_rmse_mm"]["median"] == (5.0 if errors[0] else None)
+    assert "UNMEASURED" in Path(artifact.qa_markdown_path).read_text()
+    assert set(artifact.validation.qa_warnings) == {"SOLVER_SUBOPTIMAL", "WALL_REVIEW"}
+    model = ifc.open(artifact.ifc_path)
+    for wall in model.by_type("IfcWall"):
+        props = get_pset(wall, "Pset_LaserScanverterQA")
+        if errors[props["WallID"]] is None:
+            assert props["FitRMSEStatus"] == "UNMEASURED"
+            assert props["NeedsReview"] is True
+            assert "FitRMSE_mm" not in props
+    monkeypatch.setattr("laserscanverter.cli.run_pipeline", lambda _: artifact)
+    args = ["convert", str(src), "--checkpoint", str(src), "--out-dir", str(tmp_path)]
+    assert cli_main(args) == 0
+    assert cli_main([*args, "--strict-qa"]) == 2
+    assert cli_main(["qa", artifact.ifc_path, "--strict-qa"]) == 2
+
+
+def test_clean_and_failed_qa_gates(tmp_path):
+    from dataclasses import replace
+
+    from test_export import _make_manifest
+
+    from laserscanverter.pipeline import _publish_artifact
+
+    pytest.importorskip("ifcopenshell")
+    config = PipelineConfig(tmp_path / "room.e57", tmp_path / "model.pt", tmp_path)
+    artifact = _publish_artifact(
+        config, (_room_graph(),), _make_manifest(), {}, [], False, time.perf_counter()
+    )
+    audit = artifact.validation
+    assert audit.exit_code(strict=True) == 0
+    assert cli_main(["qa", artifact.ifc_path, "--strict-qa"]) == 0
+    for invalid in (
+        replace(audit, wall_count_ifc=0),
+        replace(audit, space_count_expected=2),
+        replace(audit, geometry_roundtrip_valid=False),
+        replace(audit, georeference_valid=False),
+    ):
+        assert invalid.exit_code(strict=True) == invalid.exit_code(strict=False) == 1

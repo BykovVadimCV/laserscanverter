@@ -9,6 +9,7 @@ import sys
 import time
 import tracemalloc
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -16,6 +17,7 @@ from scipy import ndimage
 from scipy.spatial import ConvexHull
 
 from laserscanverter.contracts import (
+    IngestManifest,
     ParametricBIMArtifact,
     PipelineConfig,
     ScanTopology,
@@ -183,9 +185,17 @@ def _save_debug_topology(graph: WallTopologyGraph, out_path: Path) -> None:
         "opening_count": len(graph.openings),
         "room_count": len(graph.rooms),
         "milp_status": graph.milp_status,
+        "warnings": graph.warnings,
         "milp_mip_gap": graph.milp_mip_gap,
         "median_wall_rmse_m": graph.median_wall_rmse_m,
-        "walls": [dataclasses.asdict(wall) for wall in graph.walls],
+        "walls": [
+            {
+                **dataclasses.asdict(wall),
+                "fit_rmse_status": wall.fit_rmse_status,
+                "needs_review": wall.needs_review,
+            }
+            for wall in graph.walls
+        ],
         "junctions": [dataclasses.asdict(junc) for junc in graph.junctions],
         "openings": [dataclasses.asdict(op) for op in graph.openings],
         "rooms": [
@@ -253,22 +263,6 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
 
             # Tier 2: Reflection gate + StreamingVoxelCore + Level Isolation
             reflection_report, reflection_filters = run_reflection_gate(stream)
-            if config.debug_dir is not None:
-                (config.debug_dir / "reflection_report.json").write_text(
-                    json.dumps(
-                        {
-                            "executed": reflection_report.executed,
-                            "skipped_reason": reflection_report.skipped_reason,
-                            "stations_evaluated": reflection_report.stations_evaluated,
-                            "total_virtual_points_removed": (
-                                reflection_report.total_virtual_points_removed
-                            ),
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-
             voxel_core = StreamingVoxelCore(
                 local_origin_shift=manifest.coord_frame.local_origin_shift
             )
@@ -276,34 +270,30 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 ScanTopology.STRUCTURED_MULTISTATION,
                 ScanTopology.SINGLE_STRUCTURED_STATION,
             )
-            if is_structured and reflection_filters:
-                for station in manifest.stations:
-                    filt = reflection_filters.get(station.station_id)
-                    for chunk in stream.iter_station_chunks(
-                        station.station_id, need_normals=True, reuse_buffers=True
-                    ):
-                        if filt is not None and len(chunk.xyz) > 0:
-                            keep = filt.filter_chunk(chunk.xyz)
-                            if not np.all(keep):
-                                chunk = dataclasses.replace(
-                                    chunk,
-                                    xyz=chunk.xyz[keep],
-                                    normals=(
-                                        chunk.normals[keep] if chunk.normals is not None else None
-                                    ),
-                                    intensity=(
-                                        chunk.intensity[keep]
-                                        if chunk.intensity is not None
-                                        else None
-                                    ),
-                                    rgb=chunk.rgb[keep] if chunk.rgb is not None else None,
-                                )
-                        voxel_core.accumulate_chunk(chunk)
-                        del chunk
-            else:
-                for chunk in stream.iter_all_chunks(need_normals=True, reuse_buffers=True):
+            removed = 0
+            for chunk in stream.iter_all_chunks(need_normals=True, reuse_buffers=True):
+                filt = reflection_filters.get(chunk.station_id) if is_structured else None
+                if filt is not None:
+                    n = len(chunk.xyz)
+                    chunk = filt.filter_real_points(chunk)
+                    removed += n - len(chunk.xyz)
+                if len(chunk.xyz):
                     voxel_core.accumulate_chunk(chunk)
-                    del chunk
+                del chunk
+
+            if config.debug_dir is not None:
+                (config.debug_dir / "reflection_report.json").write_text(
+                    json.dumps(
+                        {
+                            "executed": reflection_report.executed,
+                            "skipped_reason": reflection_report.skipped_reason,
+                            "stations_evaluated": reflection_report.stations_evaluated,
+                            "total_virtual_points_removed": removed,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
 
             voxel_field = voxel_core.finalize(manifest=manifest)
             del voxel_core
@@ -399,7 +389,14 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 for graph, env in zip(raw_graphs, envelopes, strict=True)
             ]
             if any(len(graph.walls) > 0 for graph in raw_graphs):
-                for chunk in stream.iter_all_chunks(reuse_buffers=True):
+                for chunk in stream.iter_all_chunks(
+                    need_normals=bool(reflection_filters), reuse_buffers=True
+                ):
+                    filt = reflection_filters.get(chunk.station_id) if is_structured else None
+                    if filt is not None:
+                        chunk = filt.filter_real_points(chunk)
+                        if not len(chunk.xyz):
+                            continue
                     for profiler in profilers:
                         profiler.accumulate_chunk(chunk)
                     del chunk
@@ -423,8 +420,36 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
         gc.collect()
 
         # Tier 5: IFC4 Archicad export + automated EXPRESS & round-trip QA audit
-        graphs_tuple = tuple(final_graphs)
-        ifc_path = config.out_dir / f"{config.e57_path.stem}.ifc"
+        return _publish_artifact(
+            config,
+            tuple(final_graphs),
+            manifest,
+            stair_voids_by_level,
+            stage_peaks,
+            started_here,
+            t_start,
+        )
+    finally:
+        if started_here and tracemalloc.is_tracing():
+            tracemalloc.stop()
+
+
+def _publish_artifact(
+    config: PipelineConfig,
+    graphs_tuple: tuple[WallTopologyGraph, ...],
+    manifest: IngestManifest,
+    stair_voids_by_level: dict[int, tuple[np.ndarray, ...]] | None,
+    stage_peaks: list[tuple[str, float]],
+    started_here: bool,
+    t_start: float,
+) -> ParametricBIMArtifact:
+    """Stage and audit the output before replacing the previous IFC."""
+    if not graphs_tuple or any(not graph.walls for graph in graphs_tuple):
+        raise RuntimeError("Empty wall solution, refusing to export")
+    final_ifc = config.out_dir / f"{config.e57_path.stem}.ifc"
+    staging = TemporaryDirectory(dir=config.out_dir, prefix=".tmp_")
+    with staging as stage:
+        ifc_path = Path(stage) / final_ifc.name
         export_ifc4_archicad(
             graphs_tuple,
             manifest,
@@ -437,6 +462,8 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             manifest,
             stair_voids_by_level=stair_voids_by_level,
         )
+        if not validation.passed:
+            raise RuntimeError(f"IFC validation failed: {validation}")
         _record_stage_peak(stage_peaks, "tier5_export", started_here)
 
         elapsed_s = time.perf_counter() - t_start
@@ -447,8 +474,8 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
         artifact = write_qa_report(
             graphs_tuple,
             validation,
-            ifc_path,
-            config.out_dir,
+            final_ifc,
+            Path(stage),
             elapsed_total_s=elapsed_s,
             peak_host_ram_mb=peak_py_mb,
             render_plots=config.render_qa_plots or (config.debug_dir is not None),
@@ -457,7 +484,16 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             peak_gpu_vram_mb=peak_vram_mb,
             stage_python_alloc_mb=tuple(stage_peaks),
         )
-        return artifact
-    finally:
-        if started_here and tracemalloc.is_tracing():
-            tracemalloc.stop()
+        # Publish complete files only, with the validated IFC as the last rename.
+        for path in Path(stage).iterdir():
+            if path != ifc_path:
+                path.replace(config.out_dir / path.name)
+        ifc_path.replace(final_ifc)
+        return dataclasses.replace(
+            artifact,
+            qa_json_path=str(config.out_dir / Path(artifact.qa_json_path).name),
+            qa_markdown_path=str(config.out_dir / Path(artifact.qa_markdown_path).name),
+            qa_plot_paths=tuple(
+                str(config.out_dir / Path(path).name) for path in artifact.qa_plot_paths
+            ),
+        )

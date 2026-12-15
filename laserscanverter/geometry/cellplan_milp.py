@@ -5,6 +5,7 @@ import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TypedDict
 
 import numpy as np
 from scipy import ndimage, optimize, sparse
@@ -18,6 +19,7 @@ from laserscanverter.contracts import (
     RoomPolygon,
     SemanticBEVBundle,
     ThicknessSource,
+    VoxelField,
     WallFaceCandidate,
     WallJunction,
     WallSegment,
@@ -34,6 +36,18 @@ from laserscanverter.geometry.hysac_fit import (
     should_snap_faces,
 )
 from laserscanverter.preprocess.level_isolation import query_level_heights
+
+
+class _SegmentMeta(TypedDict):
+    thickness_m: float
+    left_face_offset_m: float
+    right_face_offset_m: float
+    thickness_source: ThicknessSource
+    source_face_ids: tuple[int, ...]
+    tile_support_frac: float
+    fit_rmse_m: float | None
+    orig_p1: np.ndarray
+    orig_p2: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -72,6 +86,7 @@ class CellPlanConfig:
     unified_anchor_max_entropy: float = 0.20
     unified_anchor_bonus: float = 2.0
     mip_rel_gap: float = 1e-3
+    max_acceptable_mip_gap: float = 0.02
     milp_time_limit_s: float = 10.0
     default_exterior_thickness_m: float = 0.35
     default_interior_thickness_m: float = 0.12
@@ -487,7 +502,7 @@ def _append_step_jog_connectors(
     seg_thickness_m: Sequence[float],
     arc_groups: Sequence[int | None],
     config: CellPlanConfig,
-) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], list[dict[str, object]]]:
+) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], list[_SegmentMeta]]:
     """Bridge small parallel/stepped corner jogs between unclosed straight segment endpoints."""
     out_segments = list(segments_xy)
     n_seg = len(out_segments)
@@ -546,7 +561,7 @@ def _append_step_jog_connectors(
     used_end_idxs: set[int] = set()
     accepted_mids: list[np.ndarray] = []
     accepted_pairs: list[tuple[np.ndarray, np.ndarray]] = []
-    connector_records: list[dict[str, object]] = []
+    connector_records: list[_SegmentMeta] = []
     dedup_tol = config.step_jog_dedup_tol_m
 
     for dist, ia, ib in cand_pairs:
@@ -598,7 +613,7 @@ def _append_step_jog_connectors(
                 "thickness_source": "prior_default",
                 "source_face_ids": (),
                 "tile_support_frac": 0.0,
-                "fit_rmse_m": 0.01,
+                "fit_rmse_m": None,
                 "orig_p1": pt_a.copy(),
                 "orig_p2": pt_b.copy(),
             }
@@ -759,12 +774,12 @@ def build_exact_2d_arrangement(
     # Sort outgoing half-edges CCW at each remaining vertex.
     sorted_nbrs: dict[int, list[int]] = {}
     nbr_pos: dict[tuple[int, int], int] = {}
-    for v, nbrs in pruned_adj.items():
-        if len(nbrs) < 2:
+    for v, neighbors in pruned_adj.items():
+        if len(neighbors) < 2:
             continue
         vx, vy = float(vertices_xy[v, 0]), float(vertices_xy[v, 1])
         ordered = sorted(
-            nbrs,
+            neighbors,
             key=lambda u: math.atan2(float(vertices_xy[u, 1]) - vy, float(vertices_xy[u, 0]) - vx),
         )
         sorted_nbrs[v] = ordered
@@ -1681,13 +1696,35 @@ def _trace_room_polygons(
     return tuple(rooms)
 
 
+def _solver_outcome(
+    result: optimize.OptimizeResult, cfg: CellPlanConfig
+) -> tuple[np.ndarray, float | None, tuple[str, ...]]:
+    if (
+        result.status not in (0, 1)
+        or result.x is None
+        or not np.size(result.x)
+        or not np.isfinite(result.x).all()
+    ):
+        raise RuntimeError(f"HiGHS MILP failed with status={result.status} ({result.message})")
+    raw_gap = getattr(result, "mip_gap", None)
+    gap = float(raw_gap) if raw_gap is not None and np.isfinite(raw_gap) and raw_gap >= 0 else None
+    if result.status == 1:
+        warning = (
+            "SOLVER_TIME_LIMIT_FEASIBLE"
+            if gap is not None and gap <= cfg.max_acceptable_mip_gap
+            else "SOLVER_SUBOPTIMAL"
+        )
+        return result.x, gap, (warning,)
+    return result.x, gap, ()
+
+
 def solve_cellplan_milp(
     faces: Sequence[WallFaceCandidate],
     arcs: Sequence[CurvedBayArc],
     semantic_bev: SemanticBEVBundle,
     envelope: LevelEnvelope,
     *,
-    voxel_field: object | None = None,
+    voxel_field: VoxelField | None = None,
     config: CellPlanConfig | None = None,
     panorama_priors: Sequence[PanoramaOpeningPrior] = (),
     edge_diagnostics: list[tuple[tuple[float, float], tuple[float, float], float]] | None = None,
@@ -1704,31 +1741,31 @@ def solve_cellplan_milp(
     segments_xy: list[tuple[tuple[float, float], tuple[float, float]]] = []
     seg_thickness_m: list[float] = []
     arc_groups: list[int | None] = []
-    seg_meta: list[dict[str, object]] = []
+    seg_meta: list[_SegmentMeta] = []
 
     centerlines = consolidate_wall_centerlines(
         faces,
-        voxel_field,  # type: ignore[arg-type]
+        voxel_field,
         semantic_bev,
         config=HysacConfig(),
         default_exterior_thickness_m=cfg.default_exterior_thickness_m,
         default_interior_thickness_m=cfg.default_interior_thickness_m,
     )
-    for cl in centerlines:
-        segments_xy.append((cl.p1_xy, cl.p2_xy))
-        seg_thickness_m.append(cl.thickness_m)
+    for centerline in centerlines:
+        segments_xy.append((centerline.p1_xy, centerline.p2_xy))
+        seg_thickness_m.append(centerline.thickness_m)
         arc_groups.append(None)
         seg_meta.append(
             {
-                "thickness_m": cl.thickness_m,
-                "left_face_offset_m": cl.left_face_offset_m,
-                "right_face_offset_m": cl.right_face_offset_m,
-                "thickness_source": cl.thickness_source,
-                "source_face_ids": cl.source_face_ids,
-                "tile_support_frac": cl.tile_support_frac,
-                "fit_rmse_m": cl.fit_rmse_m,
-                "orig_p1": np.array(cl.p1_xy, dtype=np.float64),
-                "orig_p2": np.array(cl.p2_xy, dtype=np.float64),
+                "thickness_m": centerline.thickness_m,
+                "left_face_offset_m": centerline.left_face_offset_m,
+                "right_face_offset_m": centerline.right_face_offset_m,
+                "thickness_source": centerline.thickness_source,
+                "source_face_ids": centerline.source_face_ids,
+                "tile_support_frac": centerline.tile_support_frac,
+                "fit_rmse_m": centerline.fit_rmse_m,
+                "orig_p1": np.array(centerline.p1_xy, dtype=np.float64),
+                "orig_p2": np.array(centerline.p2_xy, dtype=np.float64),
             }
         )
 
@@ -1793,11 +1830,11 @@ def solve_cellplan_milp(
             openings=(),
             rooms=(),
             face_candidates=tuple(faces),
-            milp_status=0,
-            milp_mip_gap=0.0,
+            milp_status=-1,  # No solver call for an empty arrangement.
+            milp_mip_gap=None,
             milp_cell_count=0,
             milp_solve_s=0.0,
-            median_wall_rmse_m=0.0,
+            median_wall_rmse_m=None,
             warnings=("EMPTY_ARRANGEMENT",),
         )
 
@@ -1877,8 +1914,8 @@ def solve_cellplan_milp(
             max_thick = max(max_thick, float(seg_meta[sid]["thickness_m"]))
             op1 = seg_meta[sid]["orig_p1"]
             op2 = seg_meta[sid]["orig_p2"]
-            u1 = float(np.dot(op1 - ep0, eu))  # type: ignore[operator]
-            u2 = float(np.dot(op2 - ep0, eu))  # type: ignore[operator]
+            u1 = float(np.dot(op1 - ep0, eu))
+            u2 = float(np.dot(op2 - ep0, eu))
             sup_s = float(seg_meta[sid]["tile_support_frac"])
             sid_spans.append((min(u1, u2), max(u1, u2), sup_s))
             ov = max(0.0, min(e_len, max(u1, u2)) - max(0.0, min(u1, u2))) / e_len
@@ -2040,10 +2077,7 @@ def solve_cellplan_milp(
         },
     )
     solve_s = time.perf_counter() - t_solve0
-    if milp_res.status in (2, 3, 4) or milp_res.x is None:
-        raise RuntimeError(f"HiGHS MILP failed with status={milp_res.status} ({milp_res.message})")
-
-    sol = milp_res.x
+    sol, mip_gap, warnings = _solver_outcome(milp_res, cfg)
     active_cells = sol[:n_cells] > 0.5
     active_edges = sol[n_cells:] > 0.5
     active_cells, active_edges = _cleanup_sliver_components(
@@ -2102,14 +2136,14 @@ def solve_cellplan_milp(
             thickness = float(meta_s["thickness_m"])
             left_off = float(meta_s["left_face_offset_m"])
             right_off = float(meta_s["right_face_offset_m"])
-            t_src: ThicknessSource = meta_s["thickness_source"]  # type: ignore[assignment]
+            t_src: ThicknessSource = meta_s["thickness_source"]
             if not is_ext and t_src in ("prior_default", "perimeter_consensus"):
                 thickness = cfg.default_interior_thickness_m
                 left_off = 0.5 * thickness
                 right_off = -0.5 * thickness
                 t_src = "prior_default"
-            src_fids: tuple[int, ...] = meta_s["source_face_ids"]  # type: ignore[assignment]
-            rmse = float(meta_s["fit_rmse_m"])
+            src_fids: tuple[int, ...] = meta_s["source_face_ids"]
+            rmse = meta_s["fit_rmse_m"]
             tsup = float(edge_hysac_cov[edge.edge_id])
         else:
             thickness = (
@@ -2119,7 +2153,7 @@ def solve_cellplan_milp(
             right_off = -0.5 * thickness
             t_src = "prior_default"
             src_fids = ()
-            rmse = 0.01
+            rmse = None
             tsup = 0.0
 
         e_p0 = np.array(edge.p0_xy, dtype=np.float64)
@@ -2199,13 +2233,8 @@ def solve_cellplan_milp(
     rooms = _trace_room_polygons(
         arrangement, active_cells, active_edges, cell_room_probs, envelope, mapped_wall_ids_by_edge
     )
-    med_rmse = float(np.median([w.fit_rmse_m for w in split_walls])) if split_walls else 0.0
-    mip_gap = (
-        float(milp_res.mip_gap)
-        if hasattr(milp_res, "mip_gap") and milp_res.mip_gap is not None
-        else 0.0
-    )
-
+    measured = [w.fit_rmse_m for w in split_walls if w.fit_rmse_m is not None]
+    med_rmse = float(np.median(measured)) if measured else None
     return WallTopologyGraph(
         schema_version="1.0",
         level_id=envelope.level_id,
@@ -2221,7 +2250,7 @@ def solve_cellplan_milp(
         milp_cell_count=n_cells,
         milp_solve_s=solve_s,
         median_wall_rmse_m=med_rmse,
-        warnings=(),
+        warnings=warnings,
     )
 
 
@@ -2315,7 +2344,11 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                         ),
                         tile_support_frac=(wi.tile_support_frac * l1 + wj.tile_support_frac * l2)
                         / (l1 + l2),
-                        fit_rmse_m=(wi.fit_rmse_m * l1 + wj.fit_rmse_m * l2) / (l1 + l2),
+                        fit_rmse_m=(
+                            None
+                            if wi.fit_rmse_m is None or wj.fit_rmse_m is None
+                            else (wi.fit_rmse_m * l1 + wj.fit_rmse_m * l2) / (l1 + l2)
+                        ),
                         mean_entropy=(wi.mean_entropy * l1 + wj.mean_entropy * l2) / (l1 + l2),
                     )
                     hi, lo = max(i, j), min(i, j)

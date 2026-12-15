@@ -681,10 +681,28 @@ class WallSegment:
     arc_ccw: bool | None
     source_face_ids: tuple[int, ...]
     tile_support_frac: float
-    fit_rmse_m: float
+    fit_rmse_m: float | None
     mean_entropy: float
 
+    @property
+    def fit_rmse_status(self) -> str:
+        return "UNMEASURED" if self.fit_rmse_m is None else "MEASURED"
+
+    @property
+    def needs_review(self) -> bool:
+        return bool(
+            self.fit_rmse_m is None
+            or self.fit_rmse_m > 0.015
+            or self.thickness_source == "prior_default"
+            or self.tile_support_frac < 0.50
+            or self.mean_entropy >= 0.45
+        )
+
     def __post_init__(self) -> None:
+        if self.fit_rmse_m is not None and (
+            not np.isfinite(self.fit_rmse_m) or self.fit_rmse_m < 0
+        ):
+            raise ValueError("Wall RMSE must be finite and nonnegative or None")
         if self.thickness_m <= 0.0:
             raise ValueError(
                 f"WallSegment {self.wall_id} thickness_m must be > 0, got {self.thickness_m}"
@@ -791,10 +809,10 @@ class WallTopologyGraph:
     rooms: tuple[RoomPolygon, ...]
     face_candidates: tuple[WallFaceCandidate, ...]
     milp_status: int
-    milp_mip_gap: float
+    milp_mip_gap: float | None
     milp_cell_count: int
     milp_solve_s: float
-    median_wall_rmse_m: float
+    median_wall_rmse_m: float | None
     warnings: tuple[str, ...]
 
 
@@ -827,6 +845,30 @@ class IFCValidationResult:
     max_wall_axis_err_m: float = 0.0
     max_space_area_rel_err: float = 0.0
     geometry_errors: tuple[str, ...] = ()
+    qa_warnings: tuple[str, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        return (
+            self.schema_valid
+            and self.georeference_valid
+            and self.geometry_roundtrip_valid
+            and not self.brep_fallback_count
+            and not self.missing_qa_pset_count
+            and not self.orphan_filling_count
+            and self.wall_count_ifc > 0
+            and self.wall_count_ifc == self.wall_count_expected
+            and self.space_count_ifc == self.space_count_expected
+            and self.junction_count_ifc == self.junction_count_expected
+            and self.opening_count_ifc == self.opening_count_expected
+            and self.door_count_ifc == self.door_count_expected
+            and self.window_count_ifc == self.window_count_expected
+        )
+
+    def exit_code(self, strict: bool) -> int:
+        if not self.passed:
+            return 1
+        return 2 if strict and self.qa_warnings else 0
 
     def __post_init__(self) -> None:
         counts = (
@@ -872,8 +914,8 @@ class ParametricBIMArtifact:
     total_room_area_m2: float
     wall_prior_default_count: int
     wall_high_entropy_count: int
-    median_wall_rmse_m: float
-    p90_wall_rmse_m: float
+    median_wall_rmse_m: float | None
+    p90_wall_rmse_m: float | None
     elapsed_total_s: float
     peak_host_ram_mb: float
     peak_python_alloc_mb: float = 0.0
@@ -886,7 +928,7 @@ class ParametricBIMArtifact:
             raise ValueError(f"level_count must be >= 1, got {self.level_count}")
         if self.total_room_area_m2 < 0.0:
             raise ValueError(f"total_room_area_m2 must be >= 0.0, got {self.total_room_area_m2}")
-        if self.median_wall_rmse_m < 0.0 or self.p90_wall_rmse_m < 0.0:
+        if any(v is not None and v < 0.0 for v in (self.median_wall_rmse_m, self.p90_wall_rmse_m)):
             raise ValueError(
                 f"wall RMSE must be >= 0.0, got median={self.median_wall_rmse_m}, "
                 f"p90={self.p90_wall_rmse_m}"

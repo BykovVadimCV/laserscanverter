@@ -480,25 +480,20 @@ def _attach_wall_qa_pset(
     ifc_file: Any, api: dict[str, Any], wall_el: Any, wall: WallSegment
 ) -> None:
     pset_qa = api["pset"].add_pset(ifc_file, product=wall_el, name="Pset_LaserScanverterQA")
-    rmse_mm = float(round(wall.fit_rmse_m * 1000.0, 3))
-    needs_review = bool(
-        wall.thickness_source == "prior_default"
-        or rmse_mm > 15.0
-        or wall.tile_support_frac < 0.50
-        or wall.mean_entropy >= 0.45
-    )
+    fit = {} if wall.fit_rmse_m is None else {"FitRMSE_mm": float(round(wall.fit_rmse_m * 1000, 3))}
     api["pset"].edit_pset(
         ifc_file,
         pset=pset_qa,
         properties={
             "WallID": int(wall.wall_id),
             "ThicknessSource": str(wall.thickness_source),
-            "FitRMSE_mm": rmse_mm,
+            "FitRMSEStatus": wall.fit_rmse_status,
+            **fit,
             "TileSupportFrac": float(round(wall.tile_support_frac, 4)),
             "MeanEntropy": float(round(wall.mean_entropy, 4)),
             "IsExternal": bool(wall.is_external),
             "IsCurved": bool(wall.arc_radius_m is not None),
-            "NeedsReview": needs_review,
+            "NeedsReview": wall.needs_review,
         },
     )
 
@@ -646,6 +641,10 @@ def export_ifc4_archicad(
     ifc_file = api["project"].create_file(version="IFC4")
     project_name = Path(manifest.path).stem or "LaserScanverterProject"
     project = api["root"].create_entity(ifc_file, ifc_class="IfcProject", name=project_name)
+    warnings = sorted({warning for graph in graphs for warning in graph.warnings})
+    if warnings:
+        qa = api["pset"].add_pset(ifc_file, product=project, name="Pset_LaserScanverterRun")
+        api["pset"].edit_pset(ifc_file, pset=qa, properties={"Warnings": ",".join(warnings)})
     site = api["root"].create_entity(ifc_file, ifc_class="IfcSite", name="Site")
     building = api["root"].create_entity(ifc_file, ifc_class="IfcBuilding", name="Building")
     api["aggregate"].assign_object(ifc_file, products=[site], relating_object=project)

@@ -412,7 +412,7 @@ def _detect_story_bases(
     unique_z_bins = unique_pairs // (x_span * y_span)
     area_hist = np.bincount(unique_z_bins, minlength=n_bins).astype(np.float64) * (cell_m * cell_m)
 
-    smooth = ndimage.gaussian_filter1d(area_hist, sigma=config.z_hist_sigma)
+    smooth: np.ndarray = ndimage.gaussian_filter1d(area_hist, sigma=config.z_hist_sigma)
 
     peaks: list[tuple[float, float]] = []
     for b_idx in range(n_bins):
@@ -602,9 +602,9 @@ def isolate_levels(
         )
     )
     hr_c, hc_c, hok_c = _xy_to_grid_indices(hf_centers, hull_origin, cfg.hull_cell_m, hull_shape)
-    hf_in_hull = np.zeros(hf_h * hf_w, dtype=bool)
-    hf_in_hull[hok_c] = interior_hull_mask[hr_c[hok_c], hc_c[hok_c]]
-    hf_in_hull = hf_in_hull.reshape(hf_h, hf_w)
+    hf_in_hull_flat = np.zeros(hf_h * hf_w, dtype=bool)
+    hf_in_hull_flat[hok_c] = interior_hull_mask[hr_c[hok_c], hc_c[hok_c]]
+    hf_in_hull = hf_in_hull_flat.reshape(hf_h, hf_w)
 
     if not story_bases:
         warnings.append(

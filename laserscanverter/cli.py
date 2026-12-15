@@ -47,13 +47,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("ifc_path", type=Path)
     p_qa.add_argument("--out-dir", type=Path, default=None)
     p_qa.add_argument("--json", action="store_true", dest="as_json")
+    for command in (p_convert, p_qa):
+        command.add_argument(
+            "--strict-qa",
+            action="store_true",
+            help="Exit 2 for review warnings on otherwise valid IFC, 1 for failures.",
+        )
     return parser
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     if not args.e57_path.is_file():
         print(f"error: file not found: {args.e57_path}", file=sys.stderr)
-        return 2
+        return 1
     manifest = inspect_e57(args.e57_path, verify_crc=args.verify_crc)
     if args.as_json:
         print(json.dumps(manifest.to_dict(), indent=2))
@@ -74,10 +80,10 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 def _cmd_convert(args: argparse.Namespace) -> int:
     if not args.e57_path.is_file():
         print(f"error: E57 file not found: {args.e57_path}", file=sys.stderr)
-        return 2
+        return 1
     if not args.checkpoint.is_file():
         print(f"error: checkpoint not found: {args.checkpoint}", file=sys.stderr)
-        return 2
+        return 1
     config = PipelineConfig(
         e57_path=args.e57_path,
         checkpoint_path=args.checkpoint,
@@ -109,22 +115,21 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         f"peak_python_alloc_mb: {artifact.peak_python_alloc_mb:.2f}, "
         f"peak_process_rss_mb: {artifact.peak_process_rss_mb:.2f}"
     )
-    ok = (
-        audit.schema_valid
-        and audit.brep_fallback_count == 0
-        and audit.missing_qa_pset_count == 0
-        and audit.orphan_filling_count == 0
-        and audit.geometry_roundtrip_valid
-    )
-    return 0 if ok else 1
+    if audit.qa_warnings:
+        print("QA warnings:", ", ".join(audit.qa_warnings), file=sys.stderr)
+    return audit.exit_code(args.strict_qa)
 
 
 def _cmd_qa(args: argparse.Namespace) -> int:
     if not args.ifc_path.is_file():
         print(f"error: IFC file not found: {args.ifc_path}", file=sys.stderr)
-        return 2
+        return 1
     audit = audit_ifc_file_only(args.ifc_path)
-    payload = dataclasses.asdict(audit)
+    payload = {
+        **dataclasses.asdict(audit),
+        "passed": audit.passed,
+        "exit_code": audit.exit_code(args.strict_qa),
+    }
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         (args.out_dir / "qa_audit.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -138,25 +143,23 @@ def _cmd_qa(args: argparse.Namespace) -> int:
         print(f"missing_qa_pset_count: {audit.missing_qa_pset_count}")
         print(f"orphan_filling_count: {audit.orphan_filling_count}")
         print(f"walls: {audit.wall_count_ifc}, spaces: {audit.space_count_ifc}")
-    ok = (
-        audit.schema_valid
-        and audit.brep_fallback_count == 0
-        and audit.missing_qa_pset_count == 0
-        and audit.orphan_filling_count == 0
-    )
-    return 0 if ok else 1
+        if audit.qa_warnings:
+            print("QA warnings:", ", ".join(audit.qa_warnings), file=sys.stderr)
+    return audit.exit_code(args.strict_qa)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.command == "inspect":
-        return _cmd_inspect(args)
-    if args.command == "convert":
-        return _cmd_convert(args)
-    if args.command == "qa":
+    try:
+        if args.command == "inspect":
+            return _cmd_inspect(args)
+        if args.command == "convert":
+            return _cmd_convert(args)
         return _cmd_qa(args)
-    return 2
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

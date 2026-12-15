@@ -613,7 +613,7 @@ def extract_wall_openings(
             )
             void_h = np.sum(clean_void & door_band, axis=1).astype(np.float64) * px
             recess_h = np.sum((clean_void | int_recess) & door_band, axis=1).astype(np.float64) * px
-            # Strong floor-grounded density void OR muted p_door (>=0.12) corroborated by >=2cm recess
+            # Floor-level void or weak door signal corroborated by a recess.
             door_col_raw = (void_h >= 1.65) | ((p_door >= 0.12) & (recess_h >= 1.65))
             d_lbl, n_d = ndimage.label(door_col_raw)
             for d_id in range(1, n_d + 1):

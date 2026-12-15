@@ -468,7 +468,9 @@ def evaluate_adaptive_wall_tiles(
         if int(col_occ.sum()) >= cfg.min_col_occupied_tiles:
             col_ref[col_idx] = float(np.percentile(counts_f[col_idx, col_occ], 60.0))
 
-    ref_smooth = ndimage.gaussian_filter1d(col_ref, sigma=cfg.smooth_sigma_tiles, mode="nearest")
+    ref_smooth: np.ndarray = ndimage.gaussian_filter1d(
+        col_ref, sigma=cfg.smooth_sigma_tiles, mode="nearest"
+    )
     floor_term = cfg.alpha_floor * min(m_wall, m_global)
     cap_term = cfg.alpha_cap * m_global
     col_thresh = np.maximum(
