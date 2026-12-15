@@ -608,6 +608,11 @@ def test_t4_u6_highs_scaling_camera_seeding_and_height_step_splitting() -> None:
     graph = solve_cellplan_milp(faces, (), sem_bev, env_seeded, config=CellPlanConfig(extend_m=0.5))
     assert graph.milp_status == 0
     assert len(graph.rooms) == 2
+    assert graph.wall_id_remap
+    for wall in graph.walls:
+        assert wall.raw_wall_ids
+        assert all(wall.wall_id in graph.wall_id_remap[i] for i in wall.raw_wall_ids)
+    assert any(len(ids) > 1 for ids in graph.wall_id_remap)
     assert sum(r.camera_count for r in graph.rooms) == 2
     assert any(j.kind == "L" for j in graph.junctions)
     assert any(j.kind == "T" for j in graph.junctions)
@@ -2711,3 +2716,168 @@ def test_stage3_slope_ifc_review(tmp_path):
         json.loads(Path(artifact.qa_json_path).read_text())["walls"]["sloped_ceiling_wall_count"]
         == 1
     )
+
+
+def test_stage4_snap_radius_and_chain_limit():
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _merge_collinear_walls, _radius_clusters
+
+    cfg = CellPlanConfig()
+    points = np.array([[0.0, 0.0], [0.02, 0.0], [0.04, 0.0]])
+    assert len(_radius_clusters(points, 0.025)) == 2
+    a = _make_wall(0, (-1.0, 0.0), (0.012, 0.0))
+    b = _make_wall(1, (0.013, 0.0), (1.0, 0.0))
+    assert len(_merge_collinear_walls([a, b], cfg)) == 1
+    for start, end in [
+        ((0.038, 0.0), (1.0, 0.0)),
+        ((0.012, 0.0), (1.0, 0.05)),
+        ((0.012, 0.0), (1.0, 1.0)),
+    ]:
+        assert len(_merge_collinear_walls([a, _make_wall(1, start, end)], cfg)) == 2
+
+
+def test_stage4_keep_connected_and_supported_short_walls():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import (
+        _classify_wall_junctions,
+        _prune_dangling_spurs,
+    )
+
+    cfg = CellPlanConfig()
+    rails = [_make_wall(i, (-1.0, y), (1.0, y)) for i, y in enumerate((0.0, 0.24))]
+    branch = _make_wall(2, (0.0, 0.0), (0.0, 0.24), is_external=False, thickness_m=0.1)
+    weak = replace(branch, tile_support_frac=0.1)
+    assert len(_prune_dangling_spurs([*rails, weak], cfg)) == 3
+    assert _prune_dangling_spurs([rails[0], weak], cfg) == [rails[0]]
+    assert len(_prune_dangling_spurs([rails[0], branch], cfg)) == 2
+    assert [j.kind for j in _classify_wall_junctions([*rails, branch])] == ["T", "T"]
+    cross = _make_wall(3, (0.0, -1.0), (0.0, 1.0))
+    assert _classify_wall_junctions([rails[0], cross])[0].kind == "X"
+
+
+def test_stage4_direct_thickness_only_and_independent_votes():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _propagate_wall_thickness
+
+    measured = _make_wall(0, (0.0, 0.0), (1.0, 0.0), thickness_m=0.24)
+    other = _make_wall(
+        1, (0.0, 3.0), (1.0, 3.0), thickness_m=0.26, thickness_source="reveal_estimated"
+    )
+    near = _make_wall(2, (1.0, 0.0), (2.0, 0.0), thickness_source="prior_default")
+    far = _make_wall(3, (2.0, 0.0), (3.0, 0.0), thickness_source="prior_default")
+    cfg = CellPlanConfig()
+    _, n, f = _propagate_wall_thickness([measured, near, far], cfg)
+    assert (n.thickness_source, n.thickness_m, n.thickness_uncertainty_m) == (
+        "neighbor_propagated",
+        0.24,
+        0.02,
+    )
+    assert n.needs_review and f == far
+    for v in (
+        replace(other, source_face_ids=(0,)),
+        replace(other, thickness_m=0.5),
+        replace(other, is_external=False),
+    ):
+        assert _propagate_wall_thickness([measured, v, far], cfg)[-1] == far
+    f = _propagate_wall_thickness([measured, other, far], cfg)[-1]
+    assert (f.thickness_source, f.thickness_m) == ("perimeter_consensus", 0.25)
+
+
+@pytest.mark.parametrize(("distance", "count"), [(0.008, 1), (0.15, 2)])
+def test_stage4_preserve_separate_measured_pairs(distance, count):
+    from laserscanverter.geometry.hysac_fit import consolidate_wall_centerlines
+
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 6.0, 3.0, default_class=2)
+    faces = [
+        WallFaceCandidate(
+            i,
+            (0.0, y),
+            (4.0, y),
+            (0.0, 1.0 if i % 2 else -1.0),
+            0.0,
+            2.8,
+            250,
+            0.005,
+            0.92,
+            "adaptive_relative",
+            0.90,
+            i ^ 1,
+        )
+        for i, y in enumerate((0.0, 0.12, distance, distance + 0.12))
+    ]
+    result = consolidate_wall_centerlines(faces, None, _wrap_semantic_bev(prob, (-1.0, -1.0)))
+    assert len(result) == count
+    assert {i for w in result for i in w.source_face_ids} == set(range(4))
+
+
+def test_stage4_missing_wall_rejects_room():
+    from laserscanverter.geometry.cellplan_milp import _trace_room_polygons
+
+    corners = [(0.0, 0.0), (3.0, 0.0), (3.0, 2.0), (0.0, 2.0)]
+    arr = build_exact_2d_arrangement(
+        list(zip(corners, corners[1:] + corners[:1], strict=True)), extend_m=0.0
+    )
+    env = _make_envelope(-1.0, -1.0, 4.0, 3.0)
+    args = (arr, np.ones(1, dtype=bool), np.ones(4, dtype=bool), [0.9], env)
+    mapping = {i: (i,) for i in range(4)}
+    (room,) = _trace_room_polygons(*args, mapping)
+    assert room.area_m2 == pytest.approx(6.0)
+    del mapping[0]
+    diagnostics = []
+    assert not _trace_room_polygons(*args, mapping, diagnostics)
+    assert "missing wall" in diagnostics[0]
+
+
+def test_stage4_visible_gap_between_unpaired_faces():
+    from laserscanverter.geometry.hysac_fit import consolidate_wall_centerlines
+
+    origin = (-1.0, -1.0)
+    prob, _ = _make_synthetic_bev(origin, 6.0, 3.0, default_class=1)
+    for y in (0.0, 0.12):
+        _paint_bev_rect(prob, origin, 0.0, y - 0.025, 4.0, y + 0.025, cls_id=2, val=0.95)
+    faces = [
+        WallFaceCandidate(
+            i,
+            (0.0, y),
+            (4.0, y),
+            (0.0, 1.0 if i else -1.0),
+            0.0,
+            2.8,
+            250,
+            0.005,
+            0.92,
+            "adaptive_relative",
+            0.90,
+            None,
+        )
+        for i, y in enumerate((0.0, 0.12))
+    ]
+    result = consolidate_wall_centerlines(faces, None, _wrap_semantic_bev(prob, origin))
+    assert len(result) == 2
+    assert sorted(w.p1_xy[1] for w in result) == pytest.approx([-0.06, 0.18])
+
+
+def test_stage4_consensus_excludes_ambiguous_faces_and_thin_facades():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _propagate_wall_thickness
+
+    a = _make_wall(0, (0.0, 0.0), (1.0, 0.0), thickness_m=0.076)
+    b = _make_wall(1, (0.0, 2.0), (1.0, 2.0), thickness_m=0.080)
+    facade = _make_wall(
+        2, (0.0, 4.0), (1.0, 4.0), thickness_m=0.35, thickness_source="prior_default"
+    )
+    cfg = CellPlanConfig()
+    assert _propagate_wall_thickness([a, b, facade], cfg)[-1] == facade
+    exterior = [replace(w, thickness_m=0.30) for w in (a, b)]
+    shared = replace(exterior[0], wall_id=3, is_external=False)
+    assert _propagate_wall_thickness([*exterior, shared, facade], cfg)[-1] == facade

@@ -618,6 +618,7 @@ class PanoramaOpeningPrior:
 ThicknessSource = Literal[
     "twin_face_measured",
     "reveal_estimated",
+    "neighbor_propagated",
     "perimeter_consensus",
     "prior_default",
 ]
@@ -684,6 +685,18 @@ class WallSegment:
     fit_rmse_m: float | None
     mean_entropy: float
     has_sloped_ceiling: bool = False
+    raw_wall_ids: tuple[int, ...] = ()
+
+    @property
+    def thickness_uncertainty_m(self) -> float:
+        """Nominal review allowance by evidence type, not a calibrated confidence interval."""
+        return {
+            "twin_face_measured": 0.005,
+            "reveal_estimated": 0.015,
+            "neighbor_propagated": 0.020,
+            "perimeter_consensus": 0.030,
+            "prior_default": 0.080,
+        }[self.thickness_source]
 
     @property
     def fit_rmse_status(self) -> str:
@@ -695,7 +708,7 @@ class WallSegment:
             self.has_sloped_ceiling
             or self.fit_rmse_m is None
             or self.fit_rmse_m > 0.015
-            or self.thickness_source == "prior_default"
+            or self.thickness_source in ("prior_default", "neighbor_propagated")
             or self.tile_support_frac < 0.50
             or self.mean_entropy >= 0.45
         )
@@ -845,6 +858,7 @@ class WallTopologyGraph:
     milp_solve_s: float
     median_wall_rmse_m: float | None
     warnings: tuple[str, ...]
+    wall_id_remap: tuple[tuple[int, ...], ...] = ()  # Indexed by raw wall ID.
 
 
 @dataclass(frozen=True)

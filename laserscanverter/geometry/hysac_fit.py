@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypedDict
@@ -394,6 +395,18 @@ def _split_face_along_tangent(
     return segments
 
 
+def _visible_gap(a: np.ndarray, b: np.ndarray, bev: SemanticBEVBundle) -> bool:
+    """Require a seen strip of room pixels flanked by two structural runs."""
+    mid = 0.5 * (a + b)
+    i, j, ok = _xy_to_bev_ij(mid, bev)
+    seen = np.zeros(len(mid), dtype=bool)
+    seen[ok] = bev.seen_mask[i[ok], j[ok]]
+    free = seen & (_sample_bev_prob(mid, bev, (1, 6, 7)) >= 0.65)
+    for side in (a, b):
+        free &= _sample_bev_prob(side, bev, (2, 3)) >= 0.5
+    return bool(np.mean(free) >= 0.6)
+
+
 def _is_valid_twin_pair(
     p1_i: np.ndarray,
     u_i: np.ndarray,
@@ -435,6 +448,8 @@ def _is_valid_twin_pair(
     ):
         return False
 
+    if sep < 0.18 and _visible_gap(xy_ov, xy_ov + sep * s_dir, semantic_bev):
+        return False
     if sep >= 0.18:
         xy_mid = xy_ov + (0.5 * sep) * s_dir[None, :]
         if _seen_room_frac(xy_mid, 0.45) >= config.twin_core_max_room_frac:
@@ -1422,6 +1437,9 @@ def consolidate_wall_centerlines(
     # 1b. Fallback 1-to-1 greedy pairing for unpaired candidates lacking paired_face_id links.
     remaining = [f for f in ordered_faces if f.face_id not in used_ids]
     fallback_candidates: list[tuple[float, WallFaceCandidate, WallFaceCandidate]] = []
+    # Face normals can point into a visible slot. Place each solid away from it.
+    gap_normals: dict[int, list[np.ndarray]] = defaultdict(list)
+    protected_pairs: set[tuple[int, int]] = set()
     for i in range(len(remaining)):
         fi = remaining[i]
         p1_i = np.array(fi.p1_xy, dtype=np.float64)
@@ -1445,6 +1463,16 @@ def consolidate_wall_centerlines(
             ov_lo = max(0.0, min(u_j1, u_j2))
             ov_hi = min(len_i, max(u_j1, u_j2))
             ov = ov_hi - ov_lo
+            if ov >= cfg.centerline_dedup_min_overlap_m:
+                stations = np.linspace(ov_lo, ov_hi, 12)
+                side_i = p1_i + stations[:, None] * u_i
+                toward = n_i if (mid_j - p1_i) @ n_i >= 0 else -n_i
+                if _visible_gap(side_i, side_i + sep * toward, semantic_bev):
+                    gap_normals[fi.face_id].append(toward)
+                    gap_normals[fj.face_id].append(-toward)
+                    protected_pairs.add((fi.face_id, fj.face_id))
+                    protected_pairs.add((fj.face_id, fi.face_id))
+                    continue
             min_len = min(len_i, max(_face_span(fj), 1e-6))
             if (
                 ov >= cfg.twin_min_overlap_m
@@ -1689,7 +1717,8 @@ def consolidate_wall_centerlines(
 
     consensus_t = (
         float(np.clip(float(np.median(reveal_thicknesses)), 0.20, cfg.reveal_max_thickness_m))
-        if reveal_thicknesses
+        if len(reveal_thicknesses) >= 2
+        and np.ptp(np.percentile(reveal_thicknesses, [25, 75])) <= 0.060
         else None
     )
     for face, is_unpaired_interior, est in unpaired_records:
@@ -1709,6 +1738,9 @@ def consolidate_wall_centerlines(
         p2 = np.array(face.p2_xy, dtype=np.float64)
         n_face = np.array(face.normal_xy, dtype=np.float64)
         n_face = n_face / max(float(np.hypot(n_face[0], n_face[1])), 1e-12)
+        directions = gap_normals.get(face.face_id, [])
+        if directions and all(n_face @ v < 0 for v in directions):
+            n_face = -n_face
         shift = -0.5 * thickness * n_face
         c1 = p1 + shift
         c2 = p2 + shift
@@ -1832,6 +1864,12 @@ def consolidate_wall_centerlines(
                 if consumed_a[idx_b]:
                     continue
                 other = kept[idx_b]
+                if protected_pairs and any(
+                    (a, b) in protected_pairs
+                    for a in cur["source_face_ids"]
+                    for b in other["source_face_ids"]
+                ):
+                    continue
                 p1_a = np.array(cur["p1_xy"], dtype=np.float64)
                 p2_a = np.array(cur["p2_xy"], dtype=np.float64)
                 d_a = p2_a - p1_a
@@ -1857,7 +1895,16 @@ def consolidate_wall_centerlines(
                 t_a = float(cur["thickness_m"])
                 t_b = float(other["thickness_m"])
                 sep_limit = min(cfg.centerline_dedup_max_sep_m, 0.5 * (t_a + t_b) + 0.04)
-                if sep < sep_limit and ov >= cfg.centerline_dedup_min_overlap_m:
+                # Separate pairs of measured faces can bound a narrow void.
+                both_measured = (
+                    cur["thickness_source"] == other["thickness_source"] == "twin_face_measured"
+                )
+                if both_measured and sep > 0.025:
+                    continue
+                duplicate_fragment = sep <= 0.025 and ov >= 0.90 * min(len_a, len_b)
+                if sep < sep_limit and (
+                    ov >= cfg.centerline_dedup_min_overlap_m or duplicate_fragment
+                ):
                     _merge_cl_into(
                         cur,
                         other,
@@ -1886,6 +1933,12 @@ def consolidate_wall_centerlines(
                 if consumed_b[idx_b]:
                     continue
                 other = kept[idx_b]
+                if protected_pairs and any(
+                    (a, b) in protected_pairs
+                    for a in cur["source_face_ids"]
+                    for b in other["source_face_ids"]
+                ):
+                    continue
                 p1_a = np.array(cur["p1_xy"], dtype=np.float64)
                 p2_a = np.array(cur["p2_xy"], dtype=np.float64)
                 d_a = p2_a - p1_a
@@ -1923,6 +1976,12 @@ def consolidate_wall_centerlines(
                 collinear_perp_limit = min(
                     cfg.centerline_merge_max_perp_m, 0.5 * abs(t_a - t_b) + 0.06
                 )
+                if (
+                    ov > 0
+                    and sep > 0.025
+                    and cur["thickness_source"] == other["thickness_source"] == "twin_face_measured"
+                ):
+                    continue
                 if sep > collinear_perp_limit or end_perp > collinear_perp_limit:
                     continue
 

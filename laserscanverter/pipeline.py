@@ -182,6 +182,7 @@ def _save_debug_topology(graph: WallTopologyGraph, out_path: Path) -> None:
         "label": graph.label,
         "local_origin_shift": list(graph.local_origin_shift),
         "wall_count": len(graph.walls),
+        "wall_id_remap": graph.wall_id_remap,
         "junction_count": len(graph.junctions),
         "opening_count": len(graph.openings),
         "room_count": len(graph.rooms),
@@ -193,6 +194,7 @@ def _save_debug_topology(graph: WallTopologyGraph, out_path: Path) -> None:
             {
                 **dataclasses.asdict(wall),
                 "fit_rmse_status": wall.fit_rmse_status,
+                "thickness_uncertainty_m": wall.thickness_uncertainty_m,
                 "needs_review": wall.needs_review,
             }
             for wall in graph.walls

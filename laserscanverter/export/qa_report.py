@@ -676,6 +676,7 @@ def render_level_qa_plot(graph: WallTopologyGraph, out_png_path: Path | str) -> 
         "twin_face_measured": "#1b9e77",
         "reveal_estimated": "#386cb0",
         "perimeter_consensus": "#7570b3",
+        "neighbor_propagated": "#7952b3",
         "prior_default": "#d95f02",
     }
 

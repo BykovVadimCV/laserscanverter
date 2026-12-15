@@ -269,6 +269,12 @@ def test_t5_u3_issue_10054_priorities_and_5055_utm_georeference(tmp_path: Path) 
     assert audit.geometry_roundtrip_valid, f"Geometry errors: {audit.geometry_errors}"
 
     model = ifcopenshell.open(str(ifc_path))
+    from ifcopenshell.util.element import get_pset
+
+    assert [
+        get_pset(w, "Pset_LaserScanverterQA", "ThicknessUncertainty_mm")
+        for w in model.by_type("IfcWall")
+    ] == [5.0] * 4
     rels = model.by_type("IfcRelConnectsPathElements")
     assert len(rels) == 4
     assert all(len(rel.RelatingPriorities) == 1 and len(rel.RelatedPriorities) == 1 for rel in rels)

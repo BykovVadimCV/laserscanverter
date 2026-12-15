@@ -64,7 +64,7 @@ class CellPlanConfig:
     step_jog_max_gap_m: float = 0.80
     step_jog_dedup_tol_m: float = 0.15
     hull_clip_pad_m: float = 0.60
-    snap_tol_m: float = 0.01
+    snap_tol_m: float = 0.025
     sliver_area_m2: float = 0.04
     min_camera_cell_area_m2: float = 0.25
     tau_edge: float = 0.38
@@ -93,8 +93,8 @@ class CellPlanConfig:
     merge_max_angle_deg: float = 1.2
     merge_max_p95_m: float = 0.020
     merge_max_thickness_diff_m: float = 0.03
-    min_spur_length_m: float = 0.80
-    join_tol_m: float = 0.02
+    min_spur_length_m: float = 0.35
+    join_tol_m: float = 0.025
     wall_room_height_offset_m: float = 0.35
     height_step_median_window_m: float = 1.20
     height_step_split_m: float = 0.15
@@ -632,11 +632,40 @@ def _append_step_jog_connectors(
     return out_segments, connector_records
 
 
+def _radius_clusters(points: np.ndarray, radius: float) -> list[list[int]]:
+    """Join closest points first. Bound each box diagonal to prevent chain collapse."""
+    groups = {i: [i] for i in range(len(points))}
+    owner = list(groups)
+    low, high = points.copy(), points.copy()
+    pairs = cKDTree(points).query_pairs(radius)
+
+    def key(pair: tuple[int, int]) -> tuple[float, tuple, tuple]:
+        a, b = pair
+        x, y = sorted((tuple(points[a]), tuple(points[b])))
+        return math.dist(x, y), x, y
+
+    for i, j in sorted(pairs, key=key):
+        a, b = owner[i], owner[j]
+        if a == b:
+            continue
+        lo = np.minimum(low[a], low[b])
+        hi = np.maximum(high[a], high[b])
+        if math.dist(lo, hi) > radius:
+            continue
+        if len(groups[a]) < len(groups[b]):
+            a, b = b, a
+        low[a], high[a] = lo, hi
+        for item in groups.pop(b):
+            owner[item] = a
+            groups[a].append(item)
+    return sorted(groups.values(), key=min)
+
+
 def build_exact_2d_arrangement(
     segments_xy: Sequence[tuple[tuple[float, float], tuple[float, float]]],
     *,
     extend_m: float = 2.5,
-    snap_tol_m: float = 0.01,
+    snap_tol_m: float = 0.025,
     sliver_area_m2: float = 0.04,
     arc_groups: Sequence[int | None] | None = None,
 ) -> PlanarArrangement:
@@ -695,38 +724,20 @@ def build_exact_2d_arrangement(
         raw_pts.append(np.array(inter_pts, dtype=np.float64))
     all_pts = np.vstack(raw_pts)
 
-    # Snap-round near-concurrent vertices via cKDTree union-find.
-    tree = cKDTree(all_pts)
-    pairs = tree.query_pairs(r=snap_tol_m)
-    parent = np.arange(len(all_pts), dtype=np.int32)
+    lengths = np.maximum(np.linalg.norm(d_arr, axis=1), 1e-6)
+    weights = np.concatenate((lengths, lengths, np.ones(len(inter_pts))))
+    clusters = _radius_clusters(all_pts, snap_tol_m)
+    vertices_xy = np.vstack(
+        [
+            all_pts[g[0]] if len(g) == 1 else np.average(all_pts[g], weights=weights[g], axis=0)
+            for g in clusters
+        ]
+    )
 
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
-
-    for a, b in pairs:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
-    clusters: dict[int, list[int]] = defaultdict(list)
-    for idx in range(len(all_pts)):
-        clusters[_find(idx)].append(idx)
-
-    verts_list: list[np.ndarray] = []
-    for members in clusters.values():
-        verts_list.append(all_pts[members].mean(axis=0))
-    vertices_xy = np.vstack(verts_list).astype(np.float64)
-
-    # Split every segment at all snapped vertices lying within 1.5 * snap_tol_m (incl. T-junctions).
+    # Split at nearby T contacts within the same radius used for endpoints.
     edge_sources: dict[tuple[int, int], set[int]] = defaultdict(set)
     edge_arc_group: dict[tuple[int, int], int | None] = {}
-    tol_seg = snap_tol_m * 1.5
+    tol_seg = snap_tol_m
 
     for seg_id in range(n_seg):
         p1 = p1_arr[seg_id]
@@ -1267,7 +1278,7 @@ def _split_wall_at_height_steps(
 
 
 def _classify_wall_junctions(
-    walls: Sequence[WallSegment], join_tol_m: float = 0.02
+    walls: Sequence[WallSegment], join_tol_m: float = 0.025
 ) -> tuple[WallJunction, ...]:
     """Classify pairwise wall meetings into IFC4 L/T/X ATSTART/ATEND/ATPATH WallJunctions."""
     junctions: list[WallJunction] = []
@@ -1485,10 +1496,15 @@ def _map_edges_to_split_walls(
     active_edges: np.ndarray,
     split_walls: Sequence[WallSegment],
     join_tol_m: float,
+    raw_by_edge: dict[int, int],
 ) -> dict[int, tuple[int, ...]]:
     """Map active arrangement edges onto post-merge/split WallSegment IDs."""
     mapped: dict[int, tuple[int, ...]] = {}
-    perp_tol = join_tol_m + 0.02
+    perp_tol = join_tol_m
+    descendants: dict[int, list[WallSegment]] = defaultdict(list)
+    for w in split_walls:
+        for raw_id in w.raw_wall_ids:
+            descendants[raw_id].append(w)
     for edge in arrangement.edges:
         if not active_edges[edge.edge_id]:
             continue
@@ -1497,7 +1513,7 @@ def _map_edges_to_split_walls(
         e_mid = 0.5 * (e0 + e1)
         matched: list[int] = []
         if edge.arc_group_id is not None:
-            for w in split_walls:
+            for w in descendants[raw_by_edge[edge.edge_id]]:
                 if w.arc_radius_m is None or w.arc_center_xy is None:
                     continue
                 cx, cy = w.arc_center_xy
@@ -1512,7 +1528,7 @@ def _map_edges_to_split_walls(
                 if ang_off <= sweep + 0.05 or ang_off >= 2.0 * math.pi - 0.05:
                     matched.append(w.wall_id)
         else:
-            for w in split_walls:
+            for w in descendants[raw_by_edge[edge.edge_id]]:
                 if w.arc_radius_m is not None:
                     continue
                 w0 = np.array(w.p1_xy, dtype=np.float64)
@@ -1528,7 +1544,7 @@ def _map_edges_to_split_walls(
                 if d0 <= perp_tol and d1 <= perp_tol:
                     u0 = float(np.dot(e0 - w0, wu))
                     u1 = float(np.dot(e1 - w0, wu))
-                    if min(wl, max(u0, u1)) - max(0.0, min(u0, u1)) > 0.01:
+                    if min(wl, max(u0, u1)) - max(0.0, min(u0, u1)) > 1e-7:
                         matched.append(w.wall_id)
         if matched:
             mapped[edge.edge_id] = tuple(matched)
@@ -1542,6 +1558,7 @@ def _trace_room_polygons(
     cell_room_probs: Sequence[float],
     envelope: LevelEnvelope,
     wall_id_by_edge: dict[int, tuple[int, ...]] | dict[int, int],
+    diagnostics: list[str] | None = None,
 ) -> tuple[RoomPolygon, ...]:
     """Group active cells connected across inactive edges and trace watertight CCW RoomPolygons."""
     n_c = len(arrangement.cells)
@@ -1580,25 +1597,23 @@ def _trace_room_polygons(
         # Directed boundary half-edges of this room component (interior on left).
         boundary_next: dict[int, list[int]] = defaultdict(list)
         bound_wall_ids: set[int] = set()
+        complete = True
         for edge in arrangement.edges:
             in_l = edge.cell_left in comp_set
             in_r = edge.cell_right in comp_set
-            if in_l and not in_r:
-                boundary_next[edge.v0].append(edge.v1)
-                if edge.edge_id in wall_id_by_edge:
-                    mapped_wids = wall_id_by_edge[edge.edge_id]
-                    if isinstance(mapped_wids, tuple):
-                        bound_wall_ids.update(mapped_wids)
-                    else:
-                        bound_wall_ids.add(mapped_wids)
-            elif in_r and not in_l:
-                boundary_next[edge.v1].append(edge.v0)
-                if edge.edge_id in wall_id_by_edge:
-                    mapped_wids = wall_id_by_edge[edge.edge_id]
-                    if isinstance(mapped_wids, tuple):
-                        bound_wall_ids.update(mapped_wids)
-                    else:
-                        bound_wall_ids.add(mapped_wids)
+            if in_l == in_r:
+                continue
+            mapped = wall_id_by_edge.get(edge.edge_id, ())
+            if mapped == ():
+                if diagnostics is not None:
+                    diagnostics.append(f"Room component {cid} missing wall on edge {edge.edge_id}")
+                complete = False
+                break
+            bound_wall_ids.update(mapped if isinstance(mapped, tuple) else (mapped,))
+            a, b = (edge.v0, edge.v1) if in_l else (edge.v1, edge.v0)
+            boundary_next[a].append(b)
+        if not complete:
+            continue
 
         # Trace all boundary loops (positive area = CCW exterior, negative = CW interior hole).
         used_he: set[tuple[int, int]] = set()
@@ -1622,16 +1637,25 @@ def _trace_room_polygons(
                     poly = arrangement.vertices_xy[loop_vs]
                     loops.append((_polygon_signed_area(poly), poly.copy()))
 
-        if not loops:
-            continue
-        pos_loops = [(a, p) for a, p in loops if a > 0.0]
-        if not pos_loops:
-            continue
-        ext_area, ext_poly = max(pos_loops, key=lambda loop_pair: loop_pair[0])
-        holes = tuple(p for a, p in loops if a < -1e-4)
+        from shapely.geometry import Polygon
+
+        positive = [p for a, p in loops if a > 0]
+        holes = tuple(p for a, p in loops if a < 0)
         total_area = float(sum(arrangement.cells[c].area_m2 for c in comp))
-        if total_area < 0.25:
+        polygon = Polygon(positive[0], holes) if len(positive) == 1 else None
+        if (
+            polygon is None
+            or not polygon.is_valid
+            or total_area < 0.50
+            or any(len(v) != 1 for v in boundary_next.values())
+            or sum(len(p) for _, p in loops) != len(boundary_next)
+            or len(loops) != 1 + len(holes)
+            or not math.isclose(polygon.area, total_area, abs_tol=1e-6)
+        ):
+            if diagnostics is not None:
+                diagnostics.append(f"Room component {cid} rejected by boundary validation")
             continue
+        ext_poly = positive[0]
 
         diffs = np.roll(ext_poly, -1, axis=0) - ext_poly
         perim = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
@@ -1652,7 +1676,9 @@ def _trace_room_polygons(
 
         cam_count = 0
         for cam in cam_xy:
-            if _point_in_polygon(float(cam[0]), float(cam[1]), ext_poly):
+            if _point_in_polygon(float(cam[0]), float(cam[1]), ext_poly) and not any(
+                _point_in_polygon(float(cam[0]), float(cam[1]), h) for h in holes
+            ):
                 cam_count += 1
 
         mean_rp = float(
@@ -2070,15 +2096,16 @@ def solve_cellplan_milp(
 
     # 5. Build initial WallSegments (collapsing active K-chord arcs to single curved WallSegments).
     raw_walls: list[WallSegment] = []
-    emitted_arcs: set[int] = set()
+    emitted_arcs: dict[int, int] = {}
+    raw_by_edge: dict[int, int] = {}
 
     for edge in arrangement.edges:
         if not active_edges[edge.edge_id]:
             continue
         if edge.arc_group_id is not None:
-            if edge.arc_group_id in emitted_arcs:
+            raw_by_edge[edge.edge_id] = emitted_arcs.setdefault(edge.arc_group_id, len(raw_walls))
+            if raw_by_edge[edge.edge_id] < len(raw_walls):
                 continue
-            emitted_arcs.add(edge.arc_group_id)
             arc = arc_by_group[edge.arc_group_id]
             in_l = edge.cell_left >= 0 and bool(active_cells[edge.cell_left])
             in_r = edge.cell_right >= 0 and bool(active_cells[edge.cell_right])
@@ -2159,6 +2186,7 @@ def solve_cellplan_milp(
             z_bot, z_top = envelope.z_floor_median_m, envelope.z_ceil_median_m
 
         wid = len(raw_walls)
+        raw_by_edge[edge.edge_id] = wid
         raw_walls.append(
             WallSegment(
                 wall_id=wid,
@@ -2176,13 +2204,14 @@ def solve_cellplan_milp(
                 arc_ccw=None,
                 source_face_ids=src_fids,
                 tile_support_frac=tsup,
-                fit_rmse_m=rmse,
+                fit_rmse_m=rmse if tsup > 0 else None,
                 mean_entropy=float(edge_entropies[edge.edge_id]),
             )
         )
 
     # 6. Post-MILP cleanup: collinear merging -> spur pruning -> height-step splitting.
-    walls_merged = _merge_collinear_walls(raw_walls, cfg)
+    originals = [replace(w, raw_wall_ids=(w.wall_id,)) for w in raw_walls]
+    walls_merged = _merge_collinear_walls(_propagate_wall_thickness(originals, cfg), cfg)
     walls_pruned = _merge_collinear_walls(_prune_dangling_spurs(walls_merged, cfg), cfg)
 
     split_walls: list[WallSegment] = []
@@ -2192,10 +2221,24 @@ def solve_cellplan_milp(
 
     junctions = _classify_wall_junctions(split_walls, join_tol_m=cfg.join_tol_m)
     mapped_wall_ids_by_edge = _map_edges_to_split_walls(
-        arrangement, active_edges, split_walls, cfg.join_tol_m
+        arrangement, active_edges, split_walls, cfg.join_tol_m, raw_by_edge
     )
+    remap: list[set[int]] = [set() for _ in raw_walls]
+    for eid, ids in mapped_wall_ids_by_edge.items():
+        remap[raw_by_edge[eid]].update(ids)
+    split_walls = [
+        replace(w, raw_wall_ids=tuple(i for i in w.raw_wall_ids if w.wall_id in remap[i]))
+        for w in split_walls
+    ]
+    room_warnings: list[str] = []
     rooms = _trace_room_polygons(
-        arrangement, active_cells, active_edges, cell_room_probs, envelope, mapped_wall_ids_by_edge
+        arrangement,
+        active_cells,
+        active_edges,
+        cell_room_probs,
+        envelope,
+        mapped_wall_ids_by_edge,
+        room_warnings,
     )
     measured = [w.fit_rmse_m for w in split_walls if w.fit_rmse_m is not None]
     med_rmse = float(np.median(measured)) if measured else None
@@ -2214,8 +2257,84 @@ def solve_cellplan_milp(
         milp_cell_count=n_cells,
         milp_solve_s=solve_s,
         median_wall_rmse_m=med_rmse,
-        warnings=warnings,
+        warnings=warnings + tuple(room_warnings),
+        wall_id_remap=tuple(tuple(sorted(ids)) for ids in remap),
     )
+
+
+def _propagate_wall_thickness(walls: list[WallSegment], cfg: CellPlanConfig) -> list[WallSegment]:
+    """Use direct measurements once. Split pieces of one face get one consensus vote."""
+    verified = [
+        w
+        for w in walls
+        if w.thickness_source in ("twin_face_measured", "reveal_estimated")
+        and w.arc_radius_m is None
+        and w.fit_rmse_m is not None
+        and w.fit_rmse_m <= 0.015
+        and w.tile_support_frac >= 0.50
+    ]
+    consensus: dict[bool, float] = {}
+    for external in (True, False):
+        # A single source can cross an exterior/interior transition after solving.
+        seen = {fid for v in walls if v.is_external != external for fid in v.source_face_ids}
+        values = []
+        for w in sorted(verified, key=lambda x: (x.thickness_uncertainty_m, x.wall_id)):
+            if (
+                w.is_external != external
+                or not w.source_face_ids
+                or seen.intersection(w.source_face_ids)
+            ):
+                continue
+            seen.update(w.source_face_ids)
+            values.append(w.thickness_m)
+        if len(values) >= 2 and np.ptp(np.percentile(values, [25, 75])) <= 0.060:
+            median = float(np.median(values))
+            # Match the existing facade reveal floor. Never inflate thin evidence.
+            if not external or median >= min(0.20, cfg.default_exterior_thickness_m):
+                consensus[external] = median
+    result = list(walls)
+    for i, w in enumerate(walls):
+        if w.arc_radius_m is not None or w.thickness_source not in (
+            "prior_default",
+            "perimeter_consensus",
+        ):
+            continue
+        local = []
+        for v in verified:
+            if v.is_external != w.is_external or min(w.z_top_m, v.z_top_m) <= max(
+                w.z_bottom_m, v.z_bottom_m
+            ):
+                continue
+            if (
+                min(math.dist(a, b) for a in (w.p1_xy, w.p2_xy) for b in (v.p1_xy, v.p2_xy))
+                > cfg.join_tol_m
+            ):
+                continue
+            d = np.subtract(w.p2_xy, w.p1_xy)
+            e = np.subtract(v.p2_xy, v.p1_xy)
+            if abs(float(d @ e)) > math.cos(math.radians(cfg.merge_max_angle_deg)) * np.linalg.norm(
+                d
+            ) * np.linalg.norm(e):
+                local.append(v.thickness_m)
+        source: ThicknessSource
+        if local:
+            if np.ptp(local) > cfg.merge_max_thickness_diff_m:
+                continue
+            thickness = float(np.median(local))
+            source = "neighbor_propagated"
+        elif w.is_external in consensus and w.thickness_source == "prior_default":
+            thickness = consensus[w.is_external]
+            source = "perimeter_consensus"
+        else:
+            continue
+        result[i] = replace(
+            w,
+            thickness_m=thickness,
+            thickness_source=source,
+            left_face_offset_m=math.copysign(thickness / 2, w.left_face_offset_m),
+            right_face_offset_m=math.copysign(thickness / 2, w.right_face_offset_m),
+        )
+    return result
 
 
 def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> list[WallSegment]:
@@ -2224,23 +2343,14 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
     changed = True
     while changed:
         changed = False
-        # Build endpoint clusters within join_tol_m.
-        ep_map: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-        for idx, w in enumerate(current):
-            if w.arc_radius_m is not None:
-                continue
-            k1 = (
-                int(round(w.p1_xy[0] / config.join_tol_m)),
-                int(round(w.p1_xy[1] / config.join_tol_m)),
-            )
-            k2 = (
-                int(round(w.p2_xy[0] / config.join_tol_m)),
-                int(round(w.p2_xy[1] / config.join_tol_m)),
-            )
-            ep_map[k1].append((idx, 0))
-            ep_map[k2].append((idx, 1))
-
-        for incident in ep_map.values():
+        endpoints = [
+            (i, end) for i, w in enumerate(current) if w.arc_radius_m is None for end in (0, 1)
+        ]
+        if not endpoints:
+            break
+        xy = np.array([current[i].p2_xy if end else current[i].p1_xy for i, end in endpoints])
+        for group in _radius_clusters(xy, config.join_tol_m):
+            incident = [endpoints[k] for k in group]
             if len(incident) < 2:
                 continue
             merged_pair = False
@@ -2251,7 +2361,10 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                     if i == j:
                         continue
                     wi, wj = current[i], current[j]
-                    if wi.is_external != wj.is_external:
+                    if (
+                        wi.is_external != wj.is_external
+                        or wi.thickness_source != wj.thickness_source
+                    ):
                         continue
                     if abs(wi.thickness_m - wj.thickness_m) > config.merge_max_thickness_diff_m:
                         continue
@@ -2261,7 +2374,7 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                     p_shared = np.array(wi.p1_xy if end_i == 0 else wi.p2_xy, dtype=np.float64)
 
                     v1 = p_shared - pi_far
-                    v2 = pj_far - p_shared
+                    v2 = pj_far - np.asarray(wj.p1_xy if end_j == 0 else wj.p2_xy)
                     l1 = float(np.hypot(v1[0], v1[1]))
                     l2 = float(np.hypot(v2[0], v2[1]))
                     if l1 < 1e-4 or l2 < 1e-4:
@@ -2291,6 +2404,7 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                     avg_t = (wi.thickness_m * l1 + wj.thickness_m * l2) / (l1 + l2)
                     merged = WallSegment(
                         wall_id=wi.wall_id,
+                        raw_wall_ids=tuple(sorted(wi.raw_wall_ids + wj.raw_wall_ids)),
                         p1_xy=(float(pi_far[0]), float(pi_far[1])),
                         p2_xy=(float(pj_far[0]), float(pj_far[1])),
                         thickness_m=avg_t,
@@ -2329,7 +2443,7 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
 
 
 def _prune_dangling_spurs(walls: list[WallSegment], config: CellPlanConfig) -> list[WallSegment]:
-    """Iteratively prune free-endpoint spurs < min_spur_length_m unless verified pilaster."""
+    """Iteratively prune free-endpoint spurs < min_spur_length_m unless supported or external."""
     current = list(walls)
     changed = True
     while changed:
@@ -2341,20 +2455,26 @@ def _prune_dangling_spurs(walls: list[WallSegment], config: CellPlanConfig) -> l
             length = math.hypot(w.p2_xy[0] - w.p1_xy[0], w.p2_xy[1] - w.p1_xy[1])
             if length >= config.min_spur_length_m:
                 continue
-            if w.thickness_m >= 0.20 and w.tile_support_frac >= 0.70:
+            if w.is_external or w.tile_support_frac >= 0.70:
                 continue
 
-            deg_p1 = 0
-            deg_p2 = 0
-            for j, other in enumerate(current):
-                if j == idx:
-                    continue
-                for pt in (other.p1_xy, other.p2_xy):
-                    if math.hypot(w.p1_xy[0] - pt[0], w.p1_xy[1] - pt[1]) <= tol:
-                        deg_p1 += 1
-                    if math.hypot(w.p2_xy[0] - pt[0], w.p2_xy[1] - pt[1]) <= tol:
-                        deg_p2 += 1
-            if deg_p1 == 0 or deg_p2 == 0:
+            def connected(point: tuple[float, float], idx: int = idx, tol: float = tol) -> bool:
+                for j, other in enumerate(current):
+                    if j == idx:
+                        continue
+                    if other.arc_radius_m is not None:
+                        if min(math.dist(point, other.p1_xy), math.dist(point, other.p2_xy)) <= tol:
+                            return True
+                    elif (
+                        _point_to_segment_dist(
+                            np.asarray(point), np.asarray(other.p1_xy), np.asarray(other.p2_xy)
+                        )
+                        <= tol
+                    ):
+                        return True
+                return False
+
+            if not connected(w.p1_xy) or not connected(w.p2_xy):
                 current.pop(idx)
                 changed = True
                 break
@@ -2419,20 +2539,10 @@ def align_duplex_perimeter_walls(
             aligned_walls.append(w2)
 
     junctions = _classify_wall_junctions(aligned_walls)
-    return WallTopologyGraph(
-        schema_version=graph_l2.schema_version,
-        level_id=graph_l2.level_id,
-        label=graph_l2.label,
-        local_origin_shift=graph_l2.local_origin_shift,
-        walls=tuple(aligned_walls),
-        junctions=junctions,
-        openings=graph_l2.openings,
-        rooms=graph_l2.rooms,
-        face_candidates=graph_l2.face_candidates,
-        milp_status=graph_l2.milp_status,
-        milp_mip_gap=graph_l2.milp_mip_gap,
-        milp_cell_count=graph_l2.milp_cell_count,
-        milp_solve_s=graph_l2.milp_solve_s,
-        median_wall_rmse_m=graph_l2.median_wall_rmse_m,
-        warnings=graph_l2.warnings,
-    )
+    before = {(j.wall_a_id, j.wall_b_id, j.kind) for j in graph_l2.junctions}
+    after = {(j.wall_a_id, j.wall_b_id, j.kind) for j in junctions}
+    if not before.issubset(after):
+        return replace(
+            graph_l2, warnings=graph_l2.warnings + ("Perimeter alignment rejected: lost junction",)
+        )
+    return replace(graph_l2, walls=tuple(aligned_walls), junctions=junctions)

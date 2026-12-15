@@ -487,6 +487,7 @@ def _attach_wall_qa_pset(
         properties={
             "WallID": int(wall.wall_id),
             "ThicknessSource": str(wall.thickness_source),
+            "ThicknessUncertainty_mm": wall.thickness_uncertainty_m * 1000,
             "FitRMSEStatus": wall.fit_rmse_status,
             **fit,
             "TileSupportFrac": float(round(wall.tile_support_frac, 4)),
