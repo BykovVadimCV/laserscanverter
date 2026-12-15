@@ -9,6 +9,7 @@ from scipy import ndimage
 
 from laserscanverter.contracts import (
     LevelEnvelope,
+    OpeningCandidateLog,
     OpeningElement,
     OpeningKind,
     OpeningSource,
@@ -48,6 +49,14 @@ class OpeningConfig:
     ext_window_min_width_m: float = 0.55
     ext_window_recess_min_m: float = 0.08
     ext_window_phys_conf: float = 0.60
+    window_pier_min_width_m: float = 0.16
+    phys_door_min_solid_wall_frac: float = 0.30
+    phys_door_max_fg_occ_frac: float = 0.40
+    phys_door_min_solid_pts_6cm: float = 4.0
+    phys_door_min_height_m: float = 1.65
+    phys_door_min_width_m: float = 0.60
+    phys_door_recess_sem_min: float = 0.12
+    phys_door_conf: float = 0.60
 
 
 def _in_interior_hull(xy: np.ndarray, envelope: LevelEnvelope) -> np.ndarray:
@@ -455,12 +464,83 @@ def _project_prior_to_wall(
     return u_lo, u_hi
 
 
+def _runs(mask: np.ndarray) -> list[slice]:
+    """Half-open contiguous intervals on the wall axis."""
+    edges = np.flatnonzero(np.diff(mask.astype(np.int8), prepend=0, append=0))
+    return [slice(int(lo), int(hi)) for lo, hi in edges.reshape(-1, 2)]
+
+
+def _split_window_piers(
+    candidates: np.ndarray, physical: np.ndarray, solid: np.ndarray, min_cols: int
+) -> None:
+    """Separate window spans only across a continuous, observed wall pier."""
+    for span in _runs(candidates):
+        windows = _runs(physical[span])
+        for left, right in zip(windows, windows[1:], strict=False):
+            gap = slice(span.start + left.stop, span.start + right.start)
+            for pier in _runs(solid[gap]):
+                if pier.stop - pier.start >= min_cols:
+                    candidates[gap.start + pier.start : gap.start + pier.stop] = False
+
+
+@dataclass
+class _CandidateTrace:
+    logs: list[OpeningCandidateLog] | None
+    level_id: int
+    host: _CompiledProfileWall
+    px: float
+    triggers: dict[str, np.ndarray]
+    door: np.ndarray
+    window: np.ndarray
+    full: np.ndarray
+    void_height: np.ndarray
+    recess_height: np.ndarray
+    solid_med: float
+    solid_fraction: float
+    foreground: np.ndarray
+
+    def record(
+        self, span: slice, rejection: str | None = None, *, opening: OpeningElement | None = None
+    ) -> None:
+        if self.logs is None:
+            return
+        self.logs.append(
+            OpeningCandidateLog(
+                level_id=self.level_id,
+                host_wall_id=self.host.wall.wall_id,
+                u_start_m=opening.u_start_m if opening else span.start * self.px,
+                u_end_m=opening.u_end_m
+                if opening
+                else min(span.stop * self.px, self.host.length_m),
+                triggers=tuple(name for name, mask in self.triggers.items() if mask[span].any()),
+                max_p_door=float(np.max(self.door[span])),
+                max_p_window=float(np.max(self.window[span])),
+                max_p_full=float(np.max(self.full[span])),
+                void_h_m=float(np.median(self.void_height[span])),
+                recess_h_m=float(np.median(self.recess_height[span])),
+                solid_med=self.solid_med,
+                solid_wall_col_frac=self.solid_fraction,
+                fg_occ_col_frac=float(np.mean(self.foreground[span])),
+                outcome="ACCEPTED" if opening else "REJECTED",
+                rejection_code=rejection,
+                opening_id=opening.opening_id if opening else None,
+                kind=opening.kind if opening else None,
+                source=opening.source if opening else None,
+                z_sill_m=opening.z_sill_m if opening else None,
+                z_head_m=opening.z_head_m if opening else None,
+                confidence=opening.confidence if opening else None,
+                needs_review=opening.needs_review if opening else None,
+            )
+        )
+
+
 def extract_wall_openings(
     profiler: StreamingOpeningProfiler,
     semantic_bev: SemanticBEVBundle,
     panorama_priors: Sequence[PanoramaOpeningPrior] = (),
     *,
     config: OpeningConfig | None = None,
+    candidate_log: list[OpeningCandidateLog] | None = None,
 ) -> tuple[OpeningElement, ...]:
     """Extract millimeter-anchored hosted OpeningElements via two-scale (u, z) profiling."""
     cfg = config if config is not None else profiler.config
@@ -516,11 +596,11 @@ def extract_wall_openings(
         for prior in panorama_priors:
             if prior.label not in ("closed_door", "window", "glass_partition"):
                 continue
-            span = _project_prior_to_wall(prior, cw)
-            if span is not None:
-                wall_priors.append((span[0], span[1], prior))
-                c_lo = max(0, int(math.floor(span[0] / px)))
-                c_hi = min(n_u, int(math.ceil(span[1] / px)))
+            prior_span = _project_prior_to_wall(prior, cw)
+            if prior_span is not None:
+                wall_priors.append((prior_span[0], prior_span[1], prior))
+                c_lo = max(0, int(math.floor(prior_span[0] / px)))
+                c_hi = min(n_u, int(math.ceil(prior_span[1] / px)))
                 prior_col_mask[c_lo:c_hi] = True
 
         # Two-scale 6x6 cm uniform sum convolution (suppresses 2 cm Poisson shot noise).
@@ -546,17 +626,14 @@ def extract_wall_openings(
         solid_cells = story_valid & solid_cols[:, None] & (c_6cm > 0.5)
         if not np.any(solid_cells):
             solid_cells = story_valid & (c_6cm > 0.5)
-        if not np.any(solid_cells):
-            continue
-        solid_med = float(np.median(c_6cm[solid_cells]))
-        d_face = float(np.median(d_mean_6cm[solid_cells]))
-        if solid_med <= 0.0:
-            continue
+        # Without reference returns, log semantic/prior intervals but never invent depth.
+        solid_med = float(np.median(c_6cm[solid_cells])) if solid_cells.any() else 0.0
+        d_face = float(np.median(d_mean_6cm[solid_cells])) if solid_med else 0.0
 
         # Foreground occlusion guard (4 cm dilated radiator/cabinet mask).
         fg_dilated = (
             ndimage.binary_dilation(fg_occ, iterations=cfg.fg_dilate_px)
-            if np.any(fg_occ)
+            if cfg.fg_dilate_px > 0 and np.any(fg_occ)
             else fg_occ
         )
         raw_void = story_valid & (c_6cm < cfg.void_rel_thresh * solid_med) & (~fg_dilated)
@@ -564,6 +641,16 @@ def extract_wall_openings(
         clean_void = ndimage.binary_closing(raw_void, iterations=1)
         clean_void = ndimage.binary_opening(clean_void, iterations=1)
 
+        # A lintel alone is not a solid column. Require returns along the wall face.
+        dense = story_valid & (c_6cm > 0.5) & (c_6cm >= cfg.void_rel_thresh * solid_med)
+        face = dense & (~fg_dilated) & (np.abs(d_mean_6cm - d_face) < cfg.jamb_recess_min_m)
+        valid_rows = np.maximum(story_valid.sum(axis=1), 1)
+        face_fraction = face.sum(axis=1) / valid_rows
+        solid_support = solid_cols & (face_fraction >= 0.50)
+        solid_fraction = float(np.mean(solid_support))
+        # Ignore isolated clutter pixels. Count columns occluded over at least 25% of the story.
+        foreground = (fg_dilated & story_valid).sum(axis=1) / valid_rows >= 0.25
+        raw_physical = np.zeros(n_u, dtype=bool)
         phys_win_cols = np.zeros(n_u, dtype=bool)
         ext_open_2d: np.ndarray | None = None
         if cw.wall.is_external:
@@ -589,11 +676,10 @@ def extract_wall_openings(
                 np.sum(ext_open_2d & lower_band, axis=1).astype(np.float64) / lower_count
             )
             phys_raw = (elev_void_h >= cfg.ext_window_min_void_height_m) & (floor_void_frac < 0.50)
-            phys_lbl, n_phys = ndimage.label(phys_raw)
-            for p_id in range(1, n_phys + 1):
-                p_mask = phys_lbl == p_id
-                if float(p_mask.sum()) * px >= cfg.ext_window_min_width_m:
-                    phys_win_cols |= p_mask
+            raw_physical = phys_raw
+            for run in _runs(phys_raw):
+                if (run.stop - run.start) * px >= cfg.ext_window_min_width_m:
+                    phys_win_cols[run] = True
 
         # Physical interior-door candidate path: recovers open or flush-recessed interior
         # doors when PlanNet p_door is muted (0.12..0.29) in cluttered/commercial scans.
@@ -614,26 +700,71 @@ def extract_wall_openings(
             void_h = np.sum(clean_void & door_band, axis=1).astype(np.float64) * px
             recess_h = np.sum((clean_void | int_recess) & door_band, axis=1).astype(np.float64) * px
             # Floor-level void or weak door signal corroborated by a recess.
-            door_col_raw = (void_h >= 1.65) | ((p_door >= 0.12) & (recess_h >= 1.65))
-            d_lbl, n_d = ndimage.label(door_col_raw)
-            for d_id in range(1, n_d + 1):
-                d_mask = d_lbl == d_id
-                if float(d_mask.sum()) * px >= 0.60:
-                    phys_door_cols |= d_mask
+            door_col_raw = (void_h >= cfg.phys_door_min_height_m) | (
+                (p_door >= cfg.phys_door_recess_sem_min) & (recess_h >= cfg.phys_door_min_height_m)
+            )
+            raw_physical = door_col_raw
+            for run in _runs(door_col_raw):
+                if (run.stop - run.start) * px >= cfg.phys_door_min_width_m:
+                    phys_door_cols[run] = True
 
         # Candidate opening u-intervals gated by semantic p_open, prior, or physical void/recess.
         cand_cols = (p_open >= cfg.sem_open_min) | prior_col_mask | phys_win_cols | phys_door_cols
         cand_cols = ndimage.binary_closing(cand_cols, iterations=3)
-        col_lbl, n_intervals = ndimage.label(cand_cols)
+        if cw.wall.is_external and np.any(phys_win_cols):
+            pier = (face_fraction >= 0.85) & ~prior_col_mask
+            _split_window_piers(
+                cand_cols, phys_win_cols, pier, max(1, math.ceil(cfg.window_pier_min_width_m / px))
+            )
+
+        trace = _CandidateTrace(
+            candidate_log,
+            semantic_bev.level_id,
+            cw,
+            px,
+            {
+                "semantic": p_open >= cfg.sem_open_min,
+                "panorama": prior_col_mask,
+                "physical_window": raw_physical if cw.wall.is_external else phys_win_cols,
+                "physical_door": raw_physical if not cw.wall.is_external else phys_door_cols,
+                "foreground": foreground,
+            },
+            p_door,
+            p_win,
+            p_full,
+            clean_void.sum(axis=1) * px if candidate_log is not None else np.empty(0),
+            (dense & ~fg_dilated & (np.abs(d_mean_6cm - d_face) >= cfg.jamb_recess_min_m)).sum(
+                axis=1
+            )
+            * px
+            if candidate_log is not None
+            else np.empty(0),
+            solid_med,
+            solid_fraction,
+            foreground,
+        )
+        if candidate_log is not None:
+            for narrow in _runs(raw_physical):
+                if not cand_cols[narrow].any():
+                    trace.record(narrow, "REJECT_MIN_WIDTH")
+        if candidate_log is not None and not cw.wall.is_external:
+            # Occlusion can erase a door-sized shadow before candidate generation.
+            shadow = (story_valid & (c_6cm < cfg.void_rel_thresh * solid_med)).sum(
+                axis=1
+            ) * px >= cfg.phys_door_min_height_m
+            for blocked in _runs(shadow & foreground & ~cand_cols):
+                if (blocked.stop - blocked.start) * px >= cfg.phys_door_min_width_m:
+                    trace.record(blocked, "REJECT_FG_OCCLUDED")
 
         wall_emitted: list[OpeningElement] = []
-        for int_id in range(1, n_intervals + 1):
-            c_idx = np.flatnonzero(col_lbl == int_id)
-            if c_idx.size == 0:
+        for span in _runs(cand_cols):
+            u_c_lo = max(0, span.start - 2)
+            u_c_hi = min(n_u, span.stop + 2)
+            if not solid_med:
+                trace.record(span, "REJECT_LOW_SOLID_REF")
                 continue
-            u_c_lo = max(0, int(c_idx[0]) - 2)
-            u_c_hi = min(n_u, int(c_idx[-1]) + 3)
             if (u_c_hi - u_c_lo) * px < cfg.min_open_width_m:
+                trace.record(span, "REJECT_MIN_WIDTH")
                 continue
 
             sub_void = clean_void[u_c_lo:u_c_hi, :]
@@ -718,8 +849,10 @@ def extract_wall_openings(
                 sub_dense = story_valid[u_c_lo:u_c_hi, :] & (
                     c_6cm[u_c_lo:u_c_hi, :] >= cfg.void_rel_thresh * solid_med
                 )
-                recess_mask = sub_dense & (
-                    np.abs(d_mean_6cm[u_c_lo:u_c_hi, :] - d_face) >= cfg.jamb_recess_min_m
+                recess_mask = (
+                    sub_dense
+                    & ~fg_dilated[u_c_lo:u_c_hi, :]
+                    & (np.abs(d_mean_6cm[u_c_lo:u_c_hi, :] - d_face) >= cfg.jamb_recess_min_m)
                 )
                 recess_mask = ndimage.binary_closing(recess_mask, iterations=1)
                 recess_mask = ndimage.binary_opening(recess_mask, iterations=1)
@@ -753,17 +886,25 @@ def extract_wall_openings(
                     best_pr = max(matching_priors, key=lambda pr: pr.confidence)
                     span_pr = _project_prior_to_wall(best_pr, cw)
                     if span_pr is None:
+                        trace.record(span, "REJECT_PRIOR_PROJECTION")
                         continue
                     u_start, u_end = span_pr
                     z_sill, z_head = best_pr.z_sill_m, best_pr.z_head_m
                     source = "pano_prior_only"
                 else:
+                    trace.record(
+                        span,
+                        "REJECT_FG_OCCLUDED"
+                        if np.mean(foreground[span]) >= cfg.phys_door_max_fg_occ_frac
+                        else "REJECT_NO_VOID_OR_RECESS",
+                    )
                     continue
 
             # Clamp u to [end_margin_m, length_m - end_margin_m].
             u_start = max(cfg.end_margin_m, float(u_start))
             u_end = min(cw.length_m - cfg.end_margin_m, float(u_end))
             if u_end - u_start < cfg.min_open_width_m:
+                trace.record(span, "REJECT_MIN_WIDTH")
                 continue
 
             # Snap sill/head to local z_floor/z_ceil within tolerances.
@@ -782,6 +923,7 @@ def extract_wall_openings(
             z_sill = max(cw.wall.z_bottom_m, float(z_sill))
             z_head = min(cw.wall.z_top_m, float(z_head))
             if z_head - z_sill < cfg.min_open_height_m:
+                trace.record(c_slice, "REJECT_MIN_HEIGHT")
                 continue
 
             # Classify opening archetype from geometry + semantic probabilities.
@@ -790,8 +932,47 @@ def extract_wall_openings(
             has_sem_or_prior = bool(float(np.max(p_open[c_slice])) >= cfg.sem_open_min) or bool(
                 matching_priors
             )
-            if (not has_sem_or_prior) and touches_floor:
-                continue
+            if not has_sem_or_prior:
+                if touches_floor:
+                    # Missing wall ends and full-height scan gaps are not door evidence.
+                    if (
+                        cw.wall.is_external
+                        or touches_ceil
+                        or z_head - z_sill < cfg.phys_door_min_height_m
+                        or np.mean(phys_door_cols[c_slice]) < 0.70
+                    ):
+                        trace.record(c_slice, "REJECT_FLOOR_GUARD")
+                        continue
+                    if np.mean(foreground[c_slice]) >= cfg.phys_door_max_fg_occ_frac:
+                        trace.record(c_slice, "REJECT_FG_OCCLUDED")
+                        continue
+                    if source == "jamb_recess":
+                        # A shallow protrusion also passes the absolute depth-difference test.
+                        # A recessed panel must sit closer to the axis from either wall face.
+                        heights = (z_centers >= z_sill) & (z_centers <= z_head)
+                        panel = dense[c_slice] & ~fg_dilated[c_slice] & heights
+                        depths = np.abs(d_mean_6cm[c_slice][panel])
+                        if (
+                            not depths.size
+                            or abs(d_face) - float(np.median(depths)) + 1e-6 < cfg.jamb_recess_min_m
+                        ):
+                            trace.record(c_slice, "REJECT_NOT_RECESSED")
+                            continue
+                    shoulder = max(1, math.ceil(0.20 / px))
+                    left = solid_support[max(0, c_slice.start - shoulder) : c_slice.start]
+                    right = solid_support[c_slice.stop : c_slice.stop + shoulder]
+                    if (
+                        solid_med < cfg.phys_door_min_solid_pts_6cm
+                        or solid_fraction < cfg.phys_door_min_solid_wall_frac
+                        or not left.any()
+                        or not right.any()
+                    ):
+                        trace.record(c_slice, "REJECT_LOW_SOLID_REF")
+                        continue
+                elif not np.any(phys_win_cols[c_slice]):
+                    # A clipped interior door shadow must not turn into a window.
+                    trace.record(c_slice, "REJECT_FLOOR_GUARD")
+                    continue
 
             mean_pd = float(np.mean(p_door[c_slice]))
             mean_pw = float(np.mean(p_win[c_slice]))
@@ -809,13 +990,16 @@ def extract_wall_openings(
             if matching_priors:
                 sem_conf = max(sem_conf, max(pr.confidence for pr in matching_priors))
             if not has_sem_or_prior:
-                sem_conf = max(sem_conf, cfg.ext_window_phys_conf)
+                sem_conf = max(
+                    sem_conf, cfg.phys_door_conf if touches_floor else cfg.ext_window_phys_conf
+                )
 
             # Enforce non-overlapping openings on the same host wall.
             if any(
                 min(u_end, prev.u_end_m) - max(u_start, prev.u_start_m) > 0.0
                 for prev in wall_emitted
             ):
+                trace.record(c_slice, "REJECT_OVERLAP_DEDUP")
                 continue
 
             elem = OpeningElement(
@@ -829,7 +1013,10 @@ def extract_wall_openings(
                 confidence=float(np.clip(sem_conf, 0.0, 1.0)),
                 source=source,
                 panorama_image_ids=pano_ids,
+                needs_review=not has_sem_or_prior
+                or source in ("pano_prior_only", "semantic_heights_fallback"),
             )
+            trace.record(c_slice, opening=elem)
             wall_emitted.append(elem)
 
         openings.extend(wall_emitted)

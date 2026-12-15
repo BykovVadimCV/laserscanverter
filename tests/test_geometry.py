@@ -2412,3 +2412,156 @@ def test_t4_r3_real_scan_kzn_eclair() -> None:
         graph = solve_cellplan_milp(faces, (), sem, levels[0], voxel_field=vf)
     assert graph.milp_status == 0
     assert len(graph.walls) >= 4
+
+
+def _stage2_profile(case, *, external=False, probability=0.08):
+    from test_export import _make_wall
+
+    wall = _make_wall(7, (0.0, 0.0), (4.0, 0.0), is_external=external, thickness_m=0.14)
+    env = _make_envelope(-1.0, -1.0, 6.0, 3.0, z_floor=0.0, z_ceil=2.8)
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 7.0, 4.0, default_class=2)
+    # Anchor samples away from bin boundaries. The wall face is 70 mm from its axis.
+    u, z = np.meshgrid(np.arange(0.01, 4.0, 0.02), np.arange(0.005, 2.8, 0.02))
+    u, z = u.ravel(), z.ravel()
+    depth = np.full_like(u, 0.07)
+    panel = (u >= 1.50) & (u < 2.40) & (z < 2.10)
+    keep = np.ones_like(u, dtype=bool)
+    if case == "windows":
+        _paint_bev_rect(prob, (-1.0, -1.0), 0.50, -0.2, 3.5, 0.2, 4)
+        keep &= ~((((u > 0.50) & (u < 1.70)) | ((u > 2.10) & (u < 3.50))) & (z > 0.85) & (z < 2.10))
+    else:
+        _paint_bev_rect(prob, (-1.0, -1.0), 1.5, -0.2, 2.4, 0.2, 3, val=probability)
+        if case in ("recess", "reverse", "protrusion"):
+            depth[panel] = 0.105 if case == "protrusion" else 0.035
+            if case == "reverse":
+                depth *= -1
+        elif case == "cabinet":
+            depth[panel & (z < 1.85)] = 0.32
+            keep &= ~(panel & (z >= 1.85))
+        elif case == "empty":
+            keep[:] = False
+        elif case == "blind":
+            keep &= ~((u > 1.50) & (u < 2.40))
+        elif case == "narrow":
+            keep &= ~(panel & (u < 1.75))
+        elif case == "partial":
+            keep &= ~panel
+            keep &= (u > 1.15) & (u < 2.75)
+        elif case == "open":
+            keep &= ~panel
+    profiler = StreamingOpeningProfiler((wall,), env)
+    points = np.column_stack([u, depth, z])[keep]
+    for i, part in enumerate(np.array_split(points, 3)):
+        profiler.accumulate_chunk(PointChunk(0, i, part))
+    return profiler, _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+
+@pytest.mark.parametrize(
+    ("case", "prob", "source"),
+    [
+        ("open", 0.08, "density_drop"),
+        ("recess", 0.16, "jamb_recess"),
+        ("reverse", 0.16, "jamb_recess"),
+    ],
+)
+def test_stage2_muted_door(case, prob, source):
+    profiler, bev = _stage2_profile(case, probability=prob)
+    result = extract_wall_openings(profiler, bev)
+    assert len(result) == 1
+    door = result[0]
+    assert door.kind == "door" and door.source == source
+    assert (door.u_start_m, door.u_end_m, door.z_sill_m, door.z_head_m) == pytest.approx(
+        (1.50, 2.40, 0.0, 2.10), abs=0.05
+    )
+    logs = []
+    assert extract_wall_openings(profiler, bev, candidate_log=logs) == result
+    assert len(logs) == 1 and logs[0].outcome == "ACCEPTED"
+    assert logs[0].opening_id == door.opening_id and logs[0].host_wall_id == 7
+    assert door.needs_review
+
+
+def test_stage2_adjacent_windows():
+    profiler, bev = _stage2_profile("windows", external=True)
+    result = extract_wall_openings(profiler, bev)
+    assert [w.kind for w in result] == ["window", "window"]
+    assert result[0].u_end_m == pytest.approx(1.70, abs=0.05)
+    assert result[1].u_start_m == pytest.approx(2.10, abs=0.05)
+
+
+@pytest.mark.parametrize(
+    ("case", "prob", "reason"),
+    [
+        ("cabinet", 0.02, "REJECT_FG_OCCLUDED"),
+        ("protrusion", 0.16, "REJECT_NOT_RECESSED"),
+        ("blind", 0.08, "REJECT_FLOOR_GUARD"),
+        ("narrow", 0.08, "REJECT_MIN_WIDTH"),
+        ("partial", 0.08, "REJECT_LOW_SOLID_REF"),
+        ("empty", 0.9, "REJECT_LOW_SOLID_REF"),
+        ("solid", 0.9, "REJECT_NO_VOID_OR_RECESS"),
+    ],
+)
+def test_stage2_false_door_guards(case, prob, reason):
+    profile, bev = _stage2_profile(case, probability=prob)
+    logs = []
+    assert not extract_wall_openings(profile, bev, candidate_log=logs)
+    assert reason in [r.rejection_code for r in logs]
+    assert all(r.outcome == "REJECTED" and r.opening_id is None for r in logs)
+
+
+def test_stage2_physical_thresholds_and_exterior():
+    from laserscanverter.geometry.openings_uz import OpeningConfig
+
+    profile, bev = _stage2_profile("open")
+    logs = []
+    assert not extract_wall_openings(
+        profile, bev, candidate_log=logs, config=OpeningConfig(phys_door_min_solid_pts_6cm=10)
+    )
+    assert logs[0].rejection_code == "REJECT_LOW_SOLID_REF"
+    exterior, bev = _stage2_profile("open", external=True)
+    assert not extract_wall_openings(exterior, bev)
+
+
+def test_stage2_thin_mullion_does_not_split():
+    from laserscanverter.geometry.openings_uz import _split_window_piers
+
+    cols = np.ones(100, dtype=bool)
+    solid = np.zeros_like(cols)
+    solid[48:52] = True
+    _split_window_piers(cols, ~solid, solid, 8)
+    assert cols.all()
+
+
+def test_stage2_recovered_door_ifc_review(tmp_path):
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("ifcopenshell")
+    from test_export import _make_manifest
+    from test_pipeline import _room_graph
+
+    from laserscanverter.contracts import PipelineConfig
+    from laserscanverter.export.qa_report import audit_ifc_file_only
+    from laserscanverter.pipeline import _publish_artifact
+
+    profile, bev = _stage2_profile("open")
+    (door,) = extract_wall_openings(profile, bev)
+    graph = _room_graph()
+    host = replace(graph.walls[0], is_external=False)
+    graph = replace(
+        graph, walls=(host, *graph.walls[1:]), openings=(replace(door, host_wall_id=host.wall_id),)
+    )
+    artifact = _publish_artifact(
+        PipelineConfig(tmp_path / "room.e57", tmp_path / "model.pt", tmp_path),
+        (graph,),
+        _make_manifest(),
+        {},
+        [],
+        False,
+        time.perf_counter(),
+    )
+    standalone = audit_ifc_file_only(artifact.ifc_path)
+    assert standalone.qa_warnings == artifact.validation.qa_warnings == ("OPENING_REVIEW",)
+    assert standalone.exit_code(True) == 2
+    assert (
+        json.loads(Path(artifact.qa_json_path).read_text())["openings"]["needs_review_count"] == 1
+    )

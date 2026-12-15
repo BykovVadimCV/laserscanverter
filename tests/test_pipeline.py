@@ -166,6 +166,14 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(
     assert (dbg_dir / "manifest.json").is_file()
     assert (dbg_dir / "reflection_report.json").is_file()
     assert (dbg_dir / "level_0_topology.json").is_file()
+    import json
+
+    rows = json.loads((dbg_dir / "level_0_opening_candidates.json").read_text())
+    graph_json = json.loads((dbg_dir / "level_0_topology.json").read_text())
+    assert [c["opening_id"] for c in rows if c["outcome"] == "ACCEPTED"] == [
+        op["opening_id"] for op in graph_json["openings"]
+    ]
+    assert not (out_default / "level_0_opening_candidates.json").exists()
 
     # 4. qa subcommand passes on valid file
     assert cli_main(["qa", str(ifc_path), "--json"]) == 0

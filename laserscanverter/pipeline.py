@@ -18,6 +18,7 @@ from scipy.spatial import ConvexHull
 
 from laserscanverter.contracts import (
     IngestManifest,
+    OpeningCandidateLog,
     ParametricBIMArtifact,
     PipelineConfig,
     ScanTopology,
@@ -403,7 +404,18 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
 
             final_graphs: list[WallTopologyGraph] = []
             for graph, profiler, bundle in zip(raw_graphs, profilers, bev_bundles, strict=True):
-                openings = extract_wall_openings(profiler, bundle)
+                candidates: list[OpeningCandidateLog] | None = (
+                    [] if config.debug_dir is not None else None
+                )
+                openings = extract_wall_openings(profiler, bundle, candidate_log=candidates)
+                if candidates is not None and config.debug_dir is not None:
+                    path = config.debug_dir / f"level_{graph.level_id}_opening_candidates.json"
+                    path.write_text(
+                        json.dumps(
+                            [dataclasses.asdict(c) for c in candidates], indent=2, allow_nan=False
+                        ),
+                        encoding="utf-8",
+                    )
                 final_graph = dataclasses.replace(graph, openings=openings)
                 final_graphs.append(final_graph)
                 if config.debug_dir is not None:

@@ -512,6 +512,7 @@ def _attach_opening_qa_pset(
             "OpeningID": int(opening.opening_id),
             "HostWallID": int(opening.host_wall_id),
             "OpeningSource": str(opening.source),
+            "NeedsReview": opening.needs_review,
             "Confidence": float(round(opening.confidence, 4)),
             "PanoramaCount": int(len(opening.panorama_image_ids)),
         },

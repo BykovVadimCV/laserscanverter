@@ -734,6 +734,34 @@ class WallJunction:
 
 
 @dataclass(frozen=True)
+class OpeningCandidateLog:
+    """Decision for one host interval. Scores are raw model outputs, not calibrated odds."""
+
+    level_id: int
+    host_wall_id: int
+    u_start_m: float
+    u_end_m: float
+    triggers: tuple[str, ...]
+    max_p_door: float
+    max_p_window: float
+    max_p_full: float
+    void_h_m: float
+    recess_h_m: float
+    solid_med: float
+    solid_wall_col_frac: float
+    fg_occ_col_frac: float
+    outcome: Literal["ACCEPTED", "REJECTED"]
+    rejection_code: str | None
+    opening_id: int | None
+    kind: OpeningKind | None
+    source: OpeningSource | None
+    z_sill_m: float | None
+    z_head_m: float | None
+    confidence: float | None
+    needs_review: bool | None
+
+
+@dataclass(frozen=True)
 class OpeningElement:
     """Hosted rectangular void / door / window anchored in host WallSegment (u, z) frame."""
 
@@ -747,6 +775,7 @@ class OpeningElement:
     confidence: float
     source: OpeningSource
     panorama_image_ids: tuple[int, ...]
+    needs_review: bool = False
 
     def __post_init__(self) -> None:
         if self.u_end_m <= self.u_start_m:

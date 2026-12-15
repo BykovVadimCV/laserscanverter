@@ -148,9 +148,13 @@ def _check_qa_psets(ifc_model: Any, util_element: Any) -> tuple[int, tuple[str, 
             pset = util_element.get_pset(product, "Pset_LaserScanverterQA")
             if not _pset_has_valid_keys(pset, OPENING_QA_KEYS):
                 missing += 1
-            elif pset and pset.get("OpeningSource") in (
-                "pano_prior_only",
-                "semantic_heights_fallback",
+            elif pset and (
+                pset.get("NeedsReview")
+                or pset.get("OpeningSource")
+                in (
+                    "pano_prior_only",
+                    "semantic_heights_fallback",
+                )
             ):
                 warnings.add("OPENING_REVIEW")
     return missing, tuple(sorted(warnings))
@@ -933,6 +937,7 @@ def write_qa_report(
         "openings": {
             "count": len(all_openings),
             "by_source": opening_source_counts,
+            "needs_review_count": sum(op.needs_review for op in all_openings),
         },
         "rooms": {
             "count": len(all_rooms),
@@ -1023,7 +1028,7 @@ def write_qa_report(
     flagged_openings = 0
     for graph in graphs:
         for opening in graph.openings:
-            if opening.source in ("pano_prior_only", "semantic_heights_fallback"):
+            if opening.needs_review:
                 flagged_openings += 1
                 md_lines.append(
                     f"| {graph.label} | {opening.opening_id} | {opening.host_wall_id} | "
