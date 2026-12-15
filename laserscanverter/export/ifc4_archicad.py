@@ -493,6 +493,7 @@ def _attach_wall_qa_pset(
             "MeanEntropy": float(round(wall.mean_entropy, 4)),
             "IsExternal": bool(wall.is_external),
             "IsCurved": bool(wall.arc_radius_m is not None),
+            "HasSlopedCeiling": wall.has_sloped_ceiling,
             "NeedsReview": wall.needs_review,
         },
     )

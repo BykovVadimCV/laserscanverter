@@ -305,6 +305,14 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 for env in envelopes:
                     np.savez_compressed(
                         config.debug_dir / f"level_{env.level_id}_envelope.npz",
+                        hf_origin_xy=env.hf_origin_xy,
+                        hf_cell_m=env.hf_cell_m,
+                        hull_origin_xy=env.hull_origin_xy,
+                        hull_cell_m=env.hull_cell_m,
+                        z_floor_observed_mask=env.z_floor_observed_mask,
+                        z_ceil_observed_mask=env.z_ceil_observed_mask,
+                        z_floor_median_m=env.z_floor_median_m,
+                        z_ceil_median_m=env.z_ceil_median_m,
                         z_floor_grid=env.z_floor_grid,
                         z_ceil_grid=env.z_ceil_grid,
                         interior_hull_mask=env.interior_hull_mask,

@@ -953,6 +953,65 @@ def isolate_levels(
     return tuple(envelopes)
 
 
+@dataclass(frozen=True)
+class WallHeightProfile:
+    floor: np.ndarray
+    ceiling: np.ndarray
+    floor_observed: np.ndarray
+    ceiling_observed: np.ndarray
+    floor_step_depth_corroborated: np.ndarray
+
+
+def sample_wall_heights(
+    envelope: LevelEnvelope,
+    xy: np.ndarray,
+    normals: np.ndarray,
+    thickness_m: float,
+    near_m: float = 0.35,
+) -> WallHeightProfile:
+    """Probe both sides from the wall faces. Never use inpainted cells as step evidence."""
+    normal = np.broadcast_to(normals, xy.shape)
+    normal = normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+    distances = np.array([near_m, 1.00, 1.50]) + thickness_m / 2
+    offsets = np.array([1.0, -1.0])[:, None] * distances
+    probes = xy[None, None, :, :] + offsets[:, :, None, None] * normal[None, None, :, :]
+    points = probes.reshape(-1, 2)
+    shape = probes.shape[:-1]
+    hr, hc, inside = _xy_to_grid_indices(
+        points, envelope.hull_origin_xy, envelope.hull_cell_m, envelope.interior_hull_mask.shape
+    )
+    inside[inside] &= envelope.interior_hull_mask[hr[inside], hc[inside]]
+    # Do not jump over an exterior gap to another part of a non-convex building.
+    interior = np.logical_and.accumulate(inside.reshape(shape), axis=1)
+    r, c, valid = _xy_to_grid_indices(
+        points, envelope.hf_origin_xy, envelope.hf_cell_m, envelope.z_floor_grid.shape
+    )
+    r = np.where(valid, r, 0)
+    c = np.where(valid, c, 0)
+    usable = interior & valid.reshape(shape)
+    floors = envelope.z_floor_grid[r, c].reshape(shape)
+    ceilings = envelope.z_ceil_grid[r, c].reshape(shape)
+    f_ok = usable & np.isfinite(floors) & envelope.z_floor_observed_mask[r, c].reshape(shape)
+    c_ok = usable & np.isfinite(ceilings) & envelope.z_ceil_observed_mask[r, c].reshape(shape)
+    floor = np.min(np.where(f_ok, floors, np.inf), axis=(0, 1)).astype(np.float64)
+    # Preserve local soffits. Use deeper ceilings only where near observations are missing.
+    tops = np.max(np.where(c_ok, ceilings, -np.inf), axis=0)
+    ceiling = np.where(
+        np.isfinite(tops[0]), tops[0], np.where(np.isfinite(tops[1]), tops[1], tops[2])
+    ).astype(np.float64)
+    seen_f = np.isfinite(floor)
+    seen_c = np.isfinite(ceiling)
+    agrees = f_ok & (np.abs(floors - np.where(seen_f, floor, 0.0)) <= 0.06)
+    confirmed = (agrees[:, 0] & agrees[:, 1:].any(axis=1)).any(axis=0)
+    return WallHeightProfile(
+        np.where(seen_f, floor, envelope.z_floor_median_m),
+        np.where(seen_c, ceiling, envelope.z_ceil_median_m),
+        seen_f,
+        seen_c,
+        confirmed,
+    )
+
+
 def query_level_heights(
     envelope: LevelEnvelope, xy: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

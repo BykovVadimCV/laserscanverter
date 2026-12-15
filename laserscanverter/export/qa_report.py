@@ -921,6 +921,7 @@ def write_qa_report(
         "walls": {
             "count": len(all_walls),
             "by_thickness_source": thickness_counts,
+            "sloped_ceiling_wall_count": sum(w.has_sloped_ceiling for w in all_walls),
             "rmse_unknown_wall_count": len(all_walls) - len(measured),
             "needs_review_count": sum(w.needs_review for w in all_walls),
             "fit_rmse_mm": {

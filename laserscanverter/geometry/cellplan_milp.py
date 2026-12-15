@@ -4,7 +4,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TypedDict
 
 import numpy as np
@@ -35,7 +35,7 @@ from laserscanverter.geometry.hysac_fit import (
     is_perimeter_rail_transition,
     should_snap_faces,
 )
-from laserscanverter.preprocess.level_isolation import query_level_heights
+from laserscanverter.preprocess.level_isolation import query_level_heights, sample_wall_heights
 
 
 class _SegmentMeta(TypedDict):
@@ -101,6 +101,12 @@ class CellPlanConfig:
     min_split_end_margin_m: float = 0.35
     opening_shift_prob_min: float = 0.30
     arc_max_sagitta_proxy_m: float = 0.03
+    ceiling_step_split_m: float = 0.20
+    height_min_piece_m: float = 0.80
+    height_huber_delta_m: float = 0.04
+    height_penalty_m2: float = 0.009
+    ceiling_slope_min: float = 0.05
+    ceiling_slope_rmse_m: float = 0.025
 
 
 @dataclass(frozen=True)
@@ -1043,23 +1049,6 @@ def _arc_to_proxy_chords(
     return [(pts[i], pts[i + 1]) for i in range(k_chords)]
 
 
-def _in_interior_hull(xy: np.ndarray, envelope: LevelEnvelope) -> np.ndarray:
-    """Test whether (N, 2) world coords fall inside unflipped interior_hull_mask."""
-    n_pts = len(xy)
-    if n_pts == 0:
-        return np.zeros(0, dtype=bool)
-    mask_hw = envelope.interior_hull_mask
-    height, width = mask_hw.shape
-    cell_m = max(float(envelope.hull_cell_m), 1e-6)
-    col = np.floor((xy[:, 0] - envelope.hull_origin_xy[0]) / cell_m).astype(np.int32)
-    row = np.floor((xy[:, 1] - envelope.hull_origin_xy[1]) / cell_m).astype(np.int32)
-    in_bounds = (row >= 0) & (row < height) & (col >= 0) & (col < width)
-    inside = np.zeros(n_pts, dtype=bool)
-    if np.any(in_bounds):
-        inside[in_bounds] = mask_hw[row[in_bounds], col[in_bounds]]
-    return inside
-
-
 def _query_wall_room_heights(
     xy: np.ndarray,
     normal_xy: np.ndarray,
@@ -1067,47 +1056,81 @@ def _query_wall_room_heights(
     envelope: LevelEnvelope,
     config: CellPlanConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Query floor and ceiling heights on interior room side(s) clear of wall sills and soffits."""
-    n_pts = len(xy)
-    if n_pts == 0:
-        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    profile = sample_wall_heights(
+        envelope, xy, normal_xy, thickness_m, config.wall_room_height_offset_m
+    )
+    return profile.floor, profile.ceiling
 
-    n_unit = normal_xy / max(float(np.hypot(normal_xy[0], normal_xy[1])), 1e-12)
-    offset_m = 0.5 * thickness_m + max(config.wall_room_height_offset_m, float(envelope.hf_cell_m))
-    pos_xy = xy + offset_m * n_unit[None, :]
-    neg_xy = xy - offset_m * n_unit[None, :]
 
-    zf_pos, zc_pos, in_pos = query_level_heights(envelope, pos_xy)
-    zf_neg, zc_neg, in_neg = query_level_heights(envelope, neg_xy)
-    hull_pos = _in_interior_hull(pos_xy, envelope)
-    hull_neg = _in_interior_hull(neg_xy, envelope)
+def _height_cuts(
+    values: np.ndarray,
+    threshold: float,
+    min_samples: int,
+    config: CellPlanConfig,
+) -> list[int]:
+    """Penalized Huber partition with segment centres restricted to observed elevations.
 
-    fin_pos = in_pos & np.isfinite(zf_pos) & np.isfinite(zc_pos)
-    fin_neg = in_neg & np.isfinite(zf_neg) & np.isfinite(zc_neg)
-    ok_pos = hull_pos & fin_pos
-    ok_neg = hull_neg & fin_neg
+    For each centre c, cache min_s(F[s] - prefix_loss[s,c]) over legal starts.
+    This gives the global optimum on the discrete grid in O(n * distinct heights).
+    Only boundaries with a real change are legal, so a short spike cannot expand
+    into a minimum-length segment by borrowing adjacent flat samples.
+    """
+    n = len(values)
+    if n < 2 * min_samples or np.ptp(values) + 1e-6 < threshold:
+        return []
+    centres = np.unique(values)
+    residual = np.abs(values[:, None] - centres)
+    clipped = np.minimum(residual, config.height_huber_delta_m)
+    prefix = np.zeros((n + 1, len(centres)))
+    np.cumsum(clipped * (residual - 0.5 * clipped), axis=0, out=prefix[1:])
+    endpoints = np.r_[0, np.flatnonzero(np.diff(values) != 0) + 1, n]
+    costs = np.full(n + 1, np.inf)
+    costs[0] = -config.height_penalty_m2
+    previous = np.zeros(n + 1, dtype=int)
+    best = np.full(len(centres), np.inf)
+    starts = np.zeros(len(centres), dtype=int)
+    cursor = 0
+    for end in endpoints[1:]:
+        while endpoints[cursor] <= end - min_samples:
+            start = endpoints[cursor]
+            candidate = costs[start] - prefix[start]
+            improve = candidate < best
+            starts[improve] = start
+            best[improve] = candidate[improve]
+            cursor += 1
+        totals = prefix[end] + best
+        centre = int(np.argmin(totals))
+        costs[end] = totals[centre] + config.height_penalty_m2
+        previous[end] = starts[centre]
+    cuts = [n]
+    while cuts[-1]:
+        cuts.append(int(previous[cuts[-1]]))
+    cuts.reverse()
+    return [
+        b
+        for a, b, c in zip(cuts, cuts[1:], cuts[2:], strict=False)
+        if abs(float(np.median(values[a:b]) - np.median(values[b:c]))) + 1e-6 >= threshold
+    ]
 
-    # Fall back to finite BEV height cells where neither side falls inside interior_hull_mask.
-    no_hull = ~(ok_pos | ok_neg)
-    if np.any(no_hull):
-        ok_pos = np.where(no_hull, fin_pos, ok_pos)
-        ok_neg = np.where(no_hull, fin_neg, ok_neg)
 
-    zf_c, zc_c, _ = query_level_heights(envelope, xy)
-    zf_room = np.where(np.isfinite(zf_c), zf_c, envelope.z_floor_median_m).astype(np.float64)
-    zc_room = np.where(np.isfinite(zc_c), zc_c, envelope.z_ceil_median_m).astype(np.float64)
-
-    both = ok_pos & ok_neg
-    only_pos = ok_pos & (~ok_neg)
-    only_neg = ok_neg & (~ok_pos)
-
-    zf_room = np.where(both, np.minimum(zf_pos, zf_neg), zf_room)
-    zc_room = np.where(both, np.maximum(zc_pos, zc_neg), zc_room)
-    zf_room = np.where(only_pos, zf_pos, zf_room)
-    zc_room = np.where(only_pos, zc_pos, zc_room)
-    zf_room = np.where(only_neg, zf_neg, zf_room)
-    zc_room = np.where(only_neg, zc_neg, zc_room)
-    return zf_room, zc_room
+def _is_sloped_ceiling(u: np.ndarray, z: np.ndarray, cell_m: float, cfg: CellPlanConfig) -> bool:
+    """Fit one sample per height-field cell to avoid penalizing grid stair steps."""
+    if len(u) < 4 or np.ptp(z) < 0.05:
+        return False
+    bins = np.floor(u / cell_m).astype(int)
+    counts = np.bincount(bins)
+    filled = counts > 0
+    if np.count_nonzero(filled) < 4:
+        return False
+    x = np.bincount(bins, weights=u)[filled] / counts[filled]
+    y = np.bincount(bins, weights=z)[filled] / counts[filled]
+    x -= x.mean()
+    y -= y.mean()
+    slope = float(x @ y / (x @ x))
+    return (
+        abs(slope) >= cfg.ceiling_slope_min
+        and float(np.sqrt(np.mean((y - slope * x) ** 2))) < cfg.ceiling_slope_rmse_m
+    )
 
 
 def _split_wall_at_height_steps(
@@ -1116,167 +1139,128 @@ def _split_wall_at_height_steps(
     semantic_bev: SemanticBEVBundle,
     config: CellPlanConfig,
 ) -> list[WallSegment]:
-    """Split straight WallSegment at >0.15 m ceiling/floor steps with endpoint & opening guards."""
+    """Segment measured floors and ceilings independently, preserving opening jambs."""
     if wall.arc_radius_m is not None:
         return [wall]
-    p1 = np.array(wall.p1_xy, dtype=np.float64)
-    p2 = np.array(wall.p2_xy, dtype=np.float64)
-    delta = p2 - p1
-    length = float(np.hypot(delta[0], delta[1]))
-    if length < 2.0 * config.min_split_end_margin_m + 0.10:
+    p1 = np.asarray(wall.p1_xy)
+    delta = np.asarray(wall.p2_xy) - p1
+    length = float(np.linalg.norm(delta))
+    if length < 0.1:
         return [wall]
-
-    u_vec = delta / length
-    n_vec = np.array([-u_vec[1], u_vec[0]], dtype=np.float64)
-    n_steps = max(5, int(math.ceil(length / 0.10)) + 1)
-    u_grid = np.linspace(0.0, length, n_steps)
-    xy_samples = p1[None, :] + u_grid[:, None] * u_vec[None, :]
-    zf, zc = _query_wall_room_heights(xy_samples, n_vec, wall.thickness_m, envelope, config)
-    band_half = max(0.08, 0.5 * wall.thickness_m + config.edge_band_pad_m)
-    p_open = _sample_bev_prob_strip_max(xy_samples, n_vec, semantic_bev, (3, 4, 5), band_half)
-    solid_mask = p_open < config.opening_shift_prob_min
-    if np.any(solid_mask) and not np.all(solid_mask):
-        zf = np.interp(u_grid, u_grid[solid_mask], zf[solid_mask])
-        zc = np.interp(u_grid, u_grid[solid_mask], zc[solid_mask])
-
-    du = length / max(n_steps - 1, 1)
-    win_k = max(3, int(round(config.height_step_median_window_m / max(du, 1e-3))) | 1)
-    zf_smooth = ndimage.median_filter(zf, size=win_k, mode="nearest")
-    zc_smooth = ndimage.median_filter(zc, size=win_k, mode="nearest")
-
-    dz_c = np.abs(np.diff(zc_smooth))
-    dz_f = np.abs(np.diff(zf_smooth))
-    raw_steps = np.flatnonzero(
-        (dz_c > config.height_step_split_m) | (dz_f > config.height_step_split_m)
+    direction = delta / length
+    normal = np.array([-direction[1], direction[0]])
+    n = min(200, max(5, math.ceil(length / 0.10)))
+    du = length / n
+    u = (np.arange(n) + 0.5) * du
+    xy = p1 + u[:, None] * direction
+    profile = sample_wall_heights(
+        envelope, xy, normal, wall.thickness_m, config.wall_room_height_offset_m
     )
-    if raw_steps.size == 0:
+    band = max(0.08, 0.5 * wall.thickness_m + config.edge_band_pad_m)
+    solid = (
+        _sample_bev_prob_strip_max(xy, normal, semantic_bev, (3, 4, 5), band)
+        < config.opening_shift_prob_min
+    )
+    floor_valid = solid & profile.floor_observed
+    ceil_valid = solid & profile.ceiling_observed
+    if not (floor_valid.any() or ceil_valid.any()):
         return [wall]
 
-    split_us: list[float] = [0.0]
+    minimum = max(config.height_min_piece_m, config.min_split_end_margin_m)
+    min_samples = max(1, math.ceil(minimum / du - 1e-8))
+    window = max(1, int(round(config.height_step_median_window_m / du)) | 1)
 
-    for step_idx in raw_steps:
-        u_cand = float(0.5 * (u_grid[step_idx] + u_grid[step_idx + 1]))
-        # Guard 2: shift any step landing inside a semantic opening to the nearer solid jamb.
-        if float(p_open[step_idx]) >= config.opening_shift_prob_min:
-            left_solid = [
-                k
-                for k in range(step_idx, -1, -1)
-                if float(p_open[k]) < config.opening_shift_prob_min
-            ]
-            right_solid = [
-                k
-                for k in range(step_idx + 1, n_steps)
-                if float(p_open[k]) < config.opening_shift_prob_min
-            ]
-            cands: list[float] = []
-            if left_solid:
-                cands.append(float(u_grid[left_solid[0]]))
-            if right_solid:
-                cands.append(float(u_grid[right_solid[0]]))
-            if cands:
-                u_cand = min(cands, key=lambda u_v: abs(u_v - u_cand))
+    def smooth(data: np.ndarray, valid: np.ndarray, fallback: float) -> np.ndarray:
+        if not valid.any():
+            return np.full(n, fallback, dtype=float)
+        # Nearest valid samples avoid inventing a third plateau across an opening.
+        observed = np.flatnonzero(valid)
+        midpoints = (observed[1:] + observed[:-1]) / 2
+        filled = data[observed[np.searchsorted(midpoints, np.arange(n))]]
+        return ndimage.median_filter(filled, size=window, mode="nearest")
 
-        # Guard 1: never create split slivers < min_split_end_margin_m from ends/prior split.
-        if (
-            u_cand - split_us[-1] >= config.min_split_end_margin_m
-            and length - u_cand >= config.min_split_end_margin_m
-        ):
-            split_us.append(u_cand)
+    confirmed = profile.floor_step_depth_corroborated & floor_valid
+    floor = smooth(profile.floor, floor_valid, wall.z_bottom_m)
+    ceiling = smooth(profile.ceiling, ceil_valid, wall.z_top_m)
+    sloped = _is_sloped_ceiling(
+        u[ceil_valid], profile.ceiling[ceil_valid], envelope.hf_cell_m, config
+    )
+    raw_floor = _height_cuts(floor, config.height_step_split_m, min_samples, config)
+    raw_ceil = (
+        [] if sloped else _height_cuts(ceiling, config.ceiling_step_split_m, min_samples, config)
+    )
 
-    split_us.append(length)
-    if len(split_us) <= 2:
-        return [wall]
+    def supported_cuts(
+        boundaries: list[int],
+        values: np.ndarray,
+        valid: np.ndarray,
+        threshold: float,
+        depth: np.ndarray | None = None,
+    ) -> list[int]:
+        # Do not let an unrelated ceiling boundary legitimize a weak floor split.
+        cuts = [0]
+        for boundary in boundaries:
+            cut = boundary
+            if not (solid[cut - 1] and solid[cut]):
+                before = np.flatnonzero(solid[:cut])
+                after = np.flatnonzero(solid[cut:])
+                if not before.size or not after.size:
+                    continue
+                cut = min(int(before[-1]) + 1, cut + int(after[0]), key=lambda k: abs(k - boundary))
+            if cut - cuts[-1] >= min_samples and n - cut >= min_samples:
+                cuts.append(cut)
+        cuts.append(n)
+        accepted = []
+        for a, b, c in zip(cuts, cuts[1:], cuts[2:], strict=False):
+            left = values[a:b][valid[a:b]]
+            right = values[b:c][valid[b:c]]
+            if min(left.size, right.size) < min_samples / 2:
+                continue
+            delta_z = float(np.median(right) - np.median(left))
+            if abs(delta_z) + 1e-6 < threshold:
+                continue
+            if depth is not None:
+                raised = slice(b, c) if delta_z > 0 else slice(a, b)
+                if depth[raised].sum() < 0.5 * valid[raised].sum():
+                    continue
+            accepted.append(b)
+        return accepted
 
-    def _span_heights(ua: float, ub: float) -> tuple[float, float]:
-        in_piece = (u_grid >= ua) & (u_grid <= ub)
-        z_bot = float(np.median(zf_smooth[in_piece])) if np.any(in_piece) else wall.z_bottom_m
-        z_top = float(np.median(zc_smooth[in_piece])) if np.any(in_piece) else wall.z_top_m
-        if z_top <= z_bot + 0.20:
-            return wall.z_bottom_m, wall.z_top_m
-        return z_bot, z_top
+    floor_cuts = supported_cuts(
+        raw_floor, floor, floor_valid, config.height_step_split_m, confirmed
+    )
+    ceil_cuts = supported_cuts(raw_ceil, ceiling, ceil_valid, config.ceiling_step_split_m)
+    keep = [0]
+    for cut in sorted(set(floor_cuts + ceil_cuts)):
+        if cut - keep[-1] >= min_samples:
+            keep.append(cut)
+    keep.append(n)
 
-    raw_spans: list[tuple[float, float, float, float]] = []
-    for k in range(len(split_us) - 1):
-        ua, ub = split_us[k], split_us[k + 1]
-        z_bot, z_top = _span_heights(ua, ub)
-        raw_spans.append((ua, ub, z_bot, z_top))
+    def piecewise(values: np.ndarray, valid: np.ndarray, cuts: list[int]) -> np.ndarray:
+        fitted = values.copy()
+        for a, b in zip([0, *cuts], [*cuts, n], strict=True):
+            supported = values[a:b][valid[a:b]]
+            fitted[a:b] = np.median(supported if supported.size else values[a:b])
+        return fitted
 
-    merged_spans: list[tuple[float, float, float, float]] = [raw_spans[0]]
-    for ua, ub, z_bot, z_top in raw_spans[1:]:
-        prev_ua, prev_ub, prev_bot, prev_top = merged_spans[-1]
-        if (
-            abs(z_bot - prev_bot) <= config.height_step_split_m
-            and abs(z_top - prev_top) <= config.height_step_split_m
-        ):
-            comb_bot, comb_top = _span_heights(prev_ua, ub)
-            merged_spans[-1] = (prev_ua, ub, comb_bot, comb_top)
-        else:
-            merged_spans.append((ua, ub, z_bot, z_top))
-
-    blip_merged = True
-    while blip_merged and len(merged_spans) >= 3:
-        blip_merged = False
-        for k_s in range(1, len(merged_spans) - 1):
-            ua, ub, _, _ = merged_spans[k_s]
-            if (ub - ua) < 2.0 * config.min_split_end_margin_m:
-                prev_ua, _, prev_bot, prev_top = merged_spans[k_s - 1]
-                _, next_ub, next_bot, next_top = merged_spans[k_s + 1]
-                if (
-                    abs(prev_bot - next_bot) <= config.height_step_split_m
-                    and abs(prev_top - next_top) <= config.height_step_split_m
-                ):
-                    comb_bot, comb_top = _span_heights(prev_ua, next_ub)
-                    merged_spans[k_s - 1 : k_s + 2] = [(prev_ua, next_ub, comb_bot, comb_top)]
-                    blip_merged = True
-                    break
-
-    if len(merged_spans) <= 1:
-        z_bot, z_top = merged_spans[0][2], merged_spans[0][3]
-        return [
-            WallSegment(
-                wall_id=-1,
-                p1_xy=wall.p1_xy,
-                p2_xy=wall.p2_xy,
-                thickness_m=wall.thickness_m,
-                thickness_source=wall.thickness_source,
-                z_bottom_m=z_bot,
-                z_top_m=z_top,
-                is_external=wall.is_external,
-                left_face_offset_m=wall.left_face_offset_m,
-                right_face_offset_m=wall.right_face_offset_m,
-                arc_center_xy=None,
-                arc_radius_m=None,
-                arc_ccw=None,
-                source_face_ids=wall.source_face_ids,
-                tile_support_frac=wall.tile_support_frac,
-                fit_rmse_m=wall.fit_rmse_m,
-                mean_entropy=wall.mean_entropy,
-            )
-        ]
-
-    pieces: list[WallSegment] = []
-    for ua, ub, z_bot, z_top in merged_spans:
-        pa = p1 + ua * u_vec
-        pb = p1 + ub * u_vec
+    fitted_floor = piecewise(floor, confirmed if confirmed.any() else floor_valid, floor_cuts)
+    fitted_ceiling = ceiling if sloped else piecewise(ceiling, ceil_valid, ceil_cuts)
+    pieces = []
+    for a, b in zip(keep, keep[1:], strict=False):
+        bot = float(np.median(fitted_floor[a:b]))
+        top = float(np.max(fitted_ceiling[a:b]) if sloped else np.median(fitted_ceiling[a:b]))
+        if top <= bot + 0.20:
+            bot, top = wall.z_bottom_m, wall.z_top_m
+        start = p1 + direction * (a * du)
+        end = p1 + direction * (b * du)
         pieces.append(
-            WallSegment(
-                wall_id=-1,
-                p1_xy=(float(pa[0]), float(pa[1])),
-                p2_xy=(float(pb[0]), float(pb[1])),
-                thickness_m=wall.thickness_m,
-                thickness_source=wall.thickness_source,
-                z_bottom_m=z_bot,
-                z_top_m=z_top,
-                is_external=wall.is_external,
-                left_face_offset_m=wall.left_face_offset_m,
-                right_face_offset_m=wall.right_face_offset_m,
-                arc_center_xy=None,
-                arc_radius_m=None,
-                arc_ccw=None,
-                source_face_ids=wall.source_face_ids,
-                tile_support_frac=wall.tile_support_frac,
-                fit_rmse_m=wall.fit_rmse_m,
-                mean_entropy=wall.mean_entropy,
+            replace(
+                wall,
+                p1_xy=wall.p1_xy if a == 0 else (float(start[0]), float(start[1])),
+                p2_xy=wall.p2_xy if b == n else (float(end[0]), float(end[1])),
+                z_bottom_m=bot,
+                z_top_m=top,
+                has_sloped_ceiling=sloped,
             )
         )
     return pieces
@@ -2204,27 +2188,7 @@ def solve_cellplan_milp(
     split_walls: list[WallSegment] = []
     for w in walls_pruned:
         for piece in _split_wall_at_height_steps(w, envelope, semantic_bev, cfg):
-            split_walls.append(
-                WallSegment(
-                    wall_id=len(split_walls),
-                    p1_xy=piece.p1_xy,
-                    p2_xy=piece.p2_xy,
-                    thickness_m=piece.thickness_m,
-                    thickness_source=piece.thickness_source,
-                    z_bottom_m=piece.z_bottom_m,
-                    z_top_m=piece.z_top_m,
-                    is_external=piece.is_external,
-                    left_face_offset_m=piece.left_face_offset_m,
-                    right_face_offset_m=piece.right_face_offset_m,
-                    arc_center_xy=piece.arc_center_xy,
-                    arc_radius_m=piece.arc_radius_m,
-                    arc_ccw=piece.arc_ccw,
-                    source_face_ids=piece.source_face_ids,
-                    tile_support_frac=piece.tile_support_frac,
-                    fit_rmse_m=piece.fit_rmse_m,
-                    mean_entropy=piece.mean_entropy,
-                )
-            )
+            split_walls.append(replace(piece, wall_id=len(split_walls)))
 
     junctions = _classify_wall_junctions(split_walls, join_tol_m=cfg.join_tol_m)
     mapped_wall_ids_by_edge = _map_edges_to_split_walls(
@@ -2447,24 +2411,8 @@ def align_duplex_perimeter_walls(
             np1 = p1 + best_shift
             np2 = p2 + best_shift
             aligned_walls.append(
-                WallSegment(
-                    wall_id=w2.wall_id,
-                    p1_xy=(float(np1[0]), float(np1[1])),
-                    p2_xy=(float(np2[0]), float(np2[1])),
-                    thickness_m=w2.thickness_m,
-                    thickness_source=w2.thickness_source,
-                    z_bottom_m=w2.z_bottom_m,
-                    z_top_m=w2.z_top_m,
-                    is_external=w2.is_external,
-                    left_face_offset_m=w2.left_face_offset_m,
-                    right_face_offset_m=w2.right_face_offset_m,
-                    arc_center_xy=w2.arc_center_xy,
-                    arc_radius_m=w2.arc_radius_m,
-                    arc_ccw=w2.arc_ccw,
-                    source_face_ids=w2.source_face_ids,
-                    tile_support_frac=w2.tile_support_frac,
-                    fit_rmse_m=w2.fit_rmse_m,
-                    mean_entropy=w2.mean_entropy,
+                replace(
+                    w2, p1_xy=(float(np1[0]), float(np1[1])), p2_xy=(float(np2[0]), float(np2[1]))
                 )
             )
         else:

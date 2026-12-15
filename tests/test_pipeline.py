@@ -168,6 +168,11 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(
     assert (dbg_dir / "level_0_topology.json").is_file()
     import json
 
+    with np.load(dbg_dir / "level_0_envelope.npz") as env:
+        for surface in ("floor", "ceil"):
+            assert env[f"z_{surface}_observed_mask"].shape == env[f"z_{surface}_grid"].shape
+        assert env["hf_origin_xy"].shape == env["hull_origin_xy"].shape == (2,)
+        assert env["hf_cell_m"] > 0 and env["hull_cell_m"] > 0
     rows = json.loads((dbg_dir / "level_0_opening_candidates.json").read_text())
     graph_json = json.loads((dbg_dir / "level_0_topology.json").read_text())
     assert [c["opening_id"] for c in rows if c["outcome"] == "ACCEPTED"] == [

@@ -683,6 +683,7 @@ class WallSegment:
     tile_support_frac: float
     fit_rmse_m: float | None
     mean_entropy: float
+    has_sloped_ceiling: bool = False
 
     @property
     def fit_rmse_status(self) -> str:
@@ -691,7 +692,8 @@ class WallSegment:
     @property
     def needs_review(self) -> bool:
         return bool(
-            self.fit_rmse_m is None
+            self.has_sloped_ceiling
+            or self.fit_rmse_m is None
             or self.fit_rmse_m > 0.015
             or self.thickness_source == "prior_default"
             or self.tile_support_frac < 0.50

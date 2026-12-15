@@ -2565,3 +2565,149 @@ def test_stage2_recovered_door_ifc_review(tmp_path):
     assert (
         json.loads(Path(artifact.qa_json_path).read_text())["openings"]["needs_review_count"] == 1
     )
+
+
+def _stage3_wall(case, *, length=8.0, reverse=False):
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    env = _make_envelope(0.0, 0.0, length, 5.0, z_floor=0.0, z_ceil=3.20)
+    row, col = np.indices(env.z_floor_grid.shape)
+    x = (col + 0.5) * env.hf_cell_m
+    y = (row + 0.5) * env.hf_cell_m
+    f = env.z_floor_grid.copy()
+    c = env.z_ceil_grid.copy()
+    obs = env.z_floor_observed_mask.copy()
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), length + 2.0, 2.0, default_class=2)
+    if case == "bench":
+        f[
+            (y < 0.55)
+            & (((x >= 0.5) & (x < 2.0)) | ((x >= 3.0) & (x < 4.5)) | ((x >= 5.5) & (x < 7.0)))
+        ] = 0.48
+    elif case in ("no_depth", "weak_and_soffit"):
+        f[(x >= length / 2)] = 0.48
+        obs[(x >= length / 2) & (y >= 1.0)] = False
+        if case == "weak_and_soffit":
+            c[x >= length / 2] = 2.75
+    elif case == "spike":
+        c[:, 6] = 2.25
+    elif case == "soffit":
+        c[x >= length / 2] = 2.75
+    elif case == "threshold":
+        c[x >= length / 2] = 3.03
+    elif case == "opening":
+        c[x >= length / 2] = 2.75
+        _paint_bev_rect(prob, (-1.0, -1.0), length / 2 - 0.40, -0.20, length / 2 + 0.50, 0.20, 3)
+    if case in ("podium", "both", "exact"):
+        f[(x >= length / 2) & (y < 2.5)] = 0.15 if case == "exact" else 0.18
+    if case in ("slope", "both"):
+        c[:] = 2.2 + 1.6 * x / length
+    env = replace(
+        env, z_floor_grid=f, z_ceil_grid=c, z_floor_observed_mask=obs, z_bounds_m=(-0.4, 4.1)
+    )
+    a, b = (0.0, 0.0), (length, 0.0)
+    wall = _make_wall(7, b if reverse else a, a if reverse else b, z_top_m=3.2)
+    return wall, env, _wrap_semantic_bev(prob, (-1.0, -1.0))
+
+
+def _stage3_pieces(case, **kwargs):
+    from laserscanverter.geometry.cellplan_milp import _split_wall_at_height_steps
+
+    return _split_wall_at_height_steps(*_stage3_wall(case, **kwargs), CellPlanConfig())
+
+
+@pytest.mark.parametrize("case", ["bench", "no_depth", "spike", "threshold"])
+def test_stage3_ignore_clutter_and_unsupported_changes(case):
+    (wall,) = _stage3_pieces(case)
+    assert wall.z_bottom_m == pytest.approx(0.0, abs=0.01)
+    assert not wall.has_sloped_ceiling
+    if case != "threshold":
+        assert wall.z_top_m == pytest.approx(3.2, abs=0.01)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("case", "step"), [("podium", 0.18), ("exact", 0.15)])
+def test_stage3_preserve_raised_floor_and_join(case, step, reverse):
+    from dataclasses import replace
+
+    from laserscanverter.geometry.cellplan_milp import _classify_wall_junctions
+
+    a, b = _stage3_pieces(case, reverse=reverse)
+    assert a.p2_xy == b.p1_xy
+    assert a.p2_xy[0] == pytest.approx(4.0, abs=0.15)
+    assert sorted([a.z_bottom_m, b.z_bottom_m]) == pytest.approx([0.0, step])
+    (junction,) = _classify_wall_junctions([replace(a, wall_id=0), replace(b, wall_id=1)])
+    assert (junction.end_a, junction.end_b) == ("ATEND", "ATSTART")
+
+
+def test_stage3_soffit_and_slope():
+    a, b = _stage3_pieces("soffit", length=6.0)
+    assert a.p2_xy[0] == pytest.approx(3.0, abs=0.15)
+    assert [a.z_top_m, b.z_top_m] == pytest.approx([3.2, 2.75])
+    (sloped,) = _stage3_pieces("slope", length=6.0)
+    assert sloped.has_sloped_ceiling and sloped.needs_review
+    assert sloped.z_top_m == pytest.approx(3.8, abs=0.09)
+    a, b = _stage3_pieces("both", length=6.0)
+    assert a.has_sloped_ceiling and b.has_sloped_ceiling
+    assert b.z_bottom_m == pytest.approx(0.18)
+
+
+def test_stage3_shift_cut_to_jamb():
+    a, b = _stage3_pieces("opening")
+    assert a.p2_xy == b.p1_xy
+    assert 3.45 <= a.p2_xy[0] <= 3.60 or 4.5 <= a.p2_xy[0] <= 4.65
+    assert [a.z_top_m, b.z_top_m] == pytest.approx([3.2, 2.75])
+
+
+def test_stage3_ceiling_step_does_not_create_a_floor_step():
+    a, b = _stage3_pieces("weak_and_soffit")
+    assert [a.z_bottom_m, b.z_bottom_m] == pytest.approx([0.0, 0.0])
+    assert [a.z_top_m, b.z_top_m] == pytest.approx([3.2, 2.75])
+
+
+def test_stage3_door_floor_ignores_shallow_clutter():
+    from laserscanverter.preprocess.level_isolation import sample_wall_heights
+
+    wall, env, _ = _stage3_wall("bench")
+    xy = np.array([[1.0, 0.0], [2.5, 0.0]])
+    profile = sample_wall_heights(env, xy, np.array([0.0, 1.0]), wall.thickness_m)
+    np.testing.assert_allclose(profile.floor, [0.0, 0.0])
+    assert profile.floor_step_depth_corroborated.tolist() == [False, True]
+    profile_wall = StreamingOpeningProfiler((wall,), env)._compiled[0]
+    np.testing.assert_allclose(profile_wall.z_floor_col, 0.0)
+
+
+def test_stage3_slope_ifc_review(tmp_path):
+    import json
+    from dataclasses import replace
+
+    from test_export import _make_manifest
+    from test_pipeline import _room_graph
+
+    from laserscanverter.contracts import PipelineConfig
+    from laserscanverter.pipeline import _publish_artifact
+
+    ifc = pytest.importorskip("ifcopenshell")
+    from ifcopenshell.util.element import get_pset
+
+    graph = _room_graph()
+    (slope,) = _stage3_pieces("slope", length=5.0)
+    graph = replace(graph, walls=(replace(slope, wall_id=0), *graph.walls[1:]))
+    artifact = _publish_artifact(
+        PipelineConfig(tmp_path / "room.e57", tmp_path / "model.pt", tmp_path),
+        (graph,),
+        _make_manifest(),
+        {},
+        [],
+        False,
+        time.perf_counter(),
+    )
+    model = ifc.open(artifact.ifc_path)
+    props = [get_pset(w, "Pset_LaserScanverterQA") for w in model.by_type("IfcWall")]
+    assert [p["WallID"] for p in props if p["HasSlopedCeiling"] and p["NeedsReview"]] == [0]
+    assert artifact.validation.exit_code(True) == 2
+    assert (
+        json.loads(Path(artifact.qa_json_path).read_text())["walls"]["sloped_ceiling_wall_count"]
+        == 1
+    )

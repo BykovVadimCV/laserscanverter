@@ -19,7 +19,7 @@ from laserscanverter.contracts import (
     WallSegment,
 )
 from laserscanverter.geometry.hysac_fit import _sample_bev_prob, _sample_bev_prob_strip_max
-from laserscanverter.preprocess.level_isolation import query_level_heights
+from laserscanverter.preprocess.level_isolation import sample_wall_heights
 
 
 @dataclass(frozen=True)
@@ -86,46 +86,11 @@ def _query_column_room_heights(
     offset_m: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample room-side floor and ceiling elevations per column clear of wall sills."""
-    n_u = len(col_xy)
-    if n_u == 0:
-        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
-
-    n_norms = np.maximum(np.hypot(col_normals[:, 0], col_normals[:, 1]), 1e-12)
-    u_norms = col_normals / n_norms[:, None]
-    probe_dist = 0.5 * thickness_m + max(offset_m, float(envelope.hf_cell_m))
-    pos_xy = col_xy + probe_dist * u_norms
-    neg_xy = col_xy - probe_dist * u_norms
-
-    zf_pos, zc_pos, in_pos = query_level_heights(envelope, pos_xy)
-    zf_neg, zc_neg, in_neg = query_level_heights(envelope, neg_xy)
-    hull_pos = _in_interior_hull(pos_xy, envelope)
-    hull_neg = _in_interior_hull(neg_xy, envelope)
-
-    fin_pos = in_pos & np.isfinite(zf_pos) & np.isfinite(zc_pos)
-    fin_neg = in_neg & np.isfinite(zf_neg) & np.isfinite(zc_neg)
-    ok_pos = hull_pos & fin_pos
-    ok_neg = hull_neg & fin_neg
-
-    no_hull = ~(ok_pos | ok_neg)
-    if np.any(no_hull):
-        ok_pos = np.where(no_hull, fin_pos, ok_pos)
-        ok_neg = np.where(no_hull, fin_neg, ok_neg)
-
-    zf_center, zc_center, _ = query_level_heights(envelope, col_xy)
-    zf_cols = np.where(np.isfinite(zf_center), zf_center, wall_z_bot).astype(np.float64)
-    zc_cols = np.where(np.isfinite(zc_center), zc_center, wall_z_top).astype(np.float64)
-
-    both = ok_pos & ok_neg
-    only_pos = ok_pos & (~ok_neg)
-    only_neg = ok_neg & (~ok_pos)
-
-    zf_cols = np.where(both, np.minimum(zf_pos, zf_neg), zf_cols)
-    zc_cols = np.where(both, np.maximum(zc_pos, zc_neg), zc_cols)
-    zf_cols = np.where(only_pos, zf_pos, zf_cols)
-    zc_cols = np.where(only_pos, zc_pos, zc_cols)
-    zf_cols = np.where(only_neg, zf_neg, zf_cols)
-    zc_cols = np.where(only_neg, zc_neg, zc_cols)
-    return zf_cols.astype(np.float32), zc_cols.astype(np.float32)
+    profile = sample_wall_heights(envelope, col_xy, col_normals, thickness_m, offset_m)
+    # Do not let an unconfirmed raised sample lift the sill above its fitted host.
+    floor = np.where(profile.floor_step_depth_corroborated, profile.floor, wall_z_bot)
+    ceiling = np.where(profile.ceiling_observed, profile.ceiling, wall_z_top)
+    return floor.astype(np.float32), ceiling.astype(np.float32)
 
 
 @dataclass
