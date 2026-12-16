@@ -1399,6 +1399,14 @@ def _face_span(face: WallFaceCandidate) -> float:
     return math.hypot(face.p2_xy[0] - face.p1_xy[0], face.p2_xy[1] - face.p1_xy[1])
 
 
+def _thickness_consensus(values: Sequence[float]) -> float | None:
+    """Quartiles underestimate disagreement for two or three independent votes."""
+    if len(values) < 2:
+        return None
+    spread = np.ptp(values) if len(values) < 4 else np.ptp(np.percentile(values, [25, 75]))
+    return float(np.median(values)) if spread <= 0.060 + 1e-9 else None
+
+
 def consolidate_wall_centerlines(
     faces: Sequence[WallFaceCandidate],
     voxel_field: VoxelField | None,
@@ -1715,12 +1723,9 @@ def consolidate_wall_centerlines(
                 reveal_thicknesses.append(est[0])
         unpaired_records.append((face, is_unpaired_interior, est))
 
-    consensus_t = (
-        float(np.clip(float(np.median(reveal_thicknesses)), 0.20, cfg.reveal_max_thickness_m))
-        if len(reveal_thicknesses) >= 2
-        and np.ptp(np.percentile(reveal_thicknesses, [25, 75])) <= 0.060
-        else None
-    )
+    consensus_t = _thickness_consensus(reveal_thicknesses)
+    if consensus_t is not None and not 0.20 <= consensus_t <= cfg.reveal_max_thickness_m:
+        consensus_t = None
     for face, is_unpaired_interior, est in unpaired_records:
         if is_unpaired_interior:
             thickness = default_interior_thickness_m

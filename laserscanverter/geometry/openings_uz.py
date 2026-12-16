@@ -57,6 +57,8 @@ class OpeningConfig:
     phys_door_min_width_m: float = 0.60
     phys_door_recess_sem_min: float = 0.12
     phys_door_conf: float = 0.60
+    recessed_door_max_sill_m: float = 0.25
+    recessed_door_min_mean_prob: float = 0.75
 
 
 def _in_interior_hull(xy: np.ndarray, envelope: LevelEnvelope) -> np.ndarray:
@@ -494,7 +496,15 @@ class _CandidateTrace:
                 z_sill_m=opening.z_sill_m if opening else None,
                 z_head_m=opening.z_head_m if opening else None,
                 confidence=opening.confidence if opening else None,
-                needs_review=opening.needs_review if opening else None,
+                needs_review=opening.needs_review
+                if opening
+                else (
+                    True
+                    if rejection == "REJECT_FG_OCCLUDED"
+                    and not self.host.wall.is_external
+                    and float(np.max(self.door[span])) >= 0.90
+                    else None
+                ),
             )
         )
 
@@ -943,6 +953,37 @@ def extract_wall_openings(
             mean_pw = float(np.mean(p_win[c_slice]))
             mean_pf = float(np.mean(p_full[c_slice]))
 
+            # A low occlusion can truncate the bottom of an otherwise door-sized panel.
+            # Require sustained door evidence and reject a solid sill below the panel.
+            recovered = False
+            if (
+                not touches_floor
+                and not touches_ceil
+                and not cw.wall.is_external
+                and source == "jamb_recess"
+                and z_sill - local_floor <= cfg.recessed_door_max_sill_m
+                and cw.wall.z_bottom_m <= local_floor + cfg.floor_snap_tol_m
+                and z_head - z_sill >= cfg.phys_door_min_height_m
+                and z_head - local_floor >= 1.90
+                and u_end - u_start >= cfg.phys_door_min_width_m
+                and mean_pd >= cfg.recessed_door_min_mean_prob
+                and max(mean_pw, mean_pf) < cfg.sem_solid_max
+                and np.mean(foreground[c_slice]) < cfg.phys_door_max_fg_occ_frac
+                and solid_med >= cfg.phys_door_min_solid_pts_6cm
+            ):
+                base = (z_centers >= local_floor + 0.04) & (z_centers < z_sill - px)
+                panel = (z_centers >= z_sill) & (z_centers < z_head)
+                inward = abs(d_face) - np.abs(d_mean_6cm[c_slice]) >= cfg.jamb_recess_min_m
+                support = (inward & dense[c_slice] & ~fg_dilated[c_slice] & panel).sum(axis=1) * px
+                if (
+                    base.any()
+                    and np.mean(face[c_slice][:, base]) < 0.25
+                    and np.median(support) >= 0.80 * cfg.phys_door_min_height_m
+                ):
+                    z_sill = max(cw.wall.z_bottom_m, local_floor)
+                    touches_floor = True
+                    recovered = True
+
             kind: OpeningKind
             if touches_floor and touches_ceil:
                 kind = "full_opening"
@@ -978,7 +1019,8 @@ def extract_wall_openings(
                 confidence=float(np.clip(sem_conf, 0.0, 1.0)),
                 source=source,
                 panorama_image_ids=pano_ids,
-                needs_review=not has_sem_or_prior
+                needs_review=recovered
+                or not has_sem_or_prior
                 or source in ("pano_prior_only", "semantic_heights_fallback"),
             )
             trace.record(c_slice, opening=elem)

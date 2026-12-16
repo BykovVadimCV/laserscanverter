@@ -2440,6 +2440,11 @@ def _stage2_profile(case, *, external=False, probability=0.08):
             depth[panel] = 0.105 if case == "protrusion" else 0.035
             if case == "reverse":
                 depth *= -1
+        elif case in ("low_clutter", "solid_sill", "raised", "low_protrusion"):
+            threshold = 0.34 if case == "raised" else 0.20
+            depth[panel & (z >= threshold)] = 0.105 if case == "low_protrusion" else 0.035
+            if case != "solid_sill":
+                depth[panel & (z < threshold)] = 0.32
         elif case == "cabinet":
             depth[panel & (z < 1.85)] = 0.32
             keep &= ~(panel & (z >= 1.85))
@@ -2906,3 +2911,65 @@ def test_room_reassembly_preserves_touching_hole_and_all_walls():
         _room_rings([*edges, np.array([(0, 0), (1, 1)])], 23.0)
     with pytest.raises(ValueError, match="one valid polygon"):
         _room_rings([*edges, *(edge + 10 for edge in edges)], 46.0)
+
+
+def test_low_occlusion_recess_needs_independent_door_evidence():
+    profiler, bev = _stage2_profile("low_clutter", probability=0.94)
+    logs = []
+    (door,) = extract_wall_openings(profiler, bev, candidate_log=logs)
+    assert door.kind == "door" and door.needs_review and door.z_sill_m == pytest.approx(0.0)
+    assert logs[0].needs_review
+    for case, prob in [
+        ("solid_sill", 0.94),
+        ("raised", 0.94),
+        ("low_protrusion", 0.94),
+        ("low_clutter", 0.45),
+    ]:
+        profiler, bev = _stage2_profile(case, probability=prob)
+        assert all(o.kind != "door" for o in extract_wall_openings(profiler, bev))
+
+
+def test_thickness_requires_continuation_and_compatible_facade():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _propagate_wall_thickness
+
+    w = _make_wall(0, (0.0, 0.0), (2.0, 0.0), thickness_source="prior_default", thickness_m=0.35)
+    thin = _make_wall(1, (2.0, 0.0), (3.0, 0.0), thickness_m=0.08)
+    reverse = _make_wall(2, (3.0, 0.0), (2.0, 0.0), thickness_m=0.28)
+    overlap = replace(reverse, p1_xy=(1.0, 0.0))
+    for other in (thin, overlap):
+        assert _propagate_wall_thickness([w, other], CellPlanConfig())[0] == w
+    assert _propagate_wall_thickness([w, reverse], CellPlanConfig())[0].thickness_m == 0.28
+
+
+def test_short_fragment_merge_requires_same_fit_and_low_displacement():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _merge_collinear_walls
+
+    wall = _make_wall(0, (0.0, 0.0), (2.0, 0.0))
+    short = _make_wall(1, (2.0, 0.0), (2.08, 0.004))
+    same = replace(short, source_face_ids=wall.source_face_ids)
+    assert len(_merge_collinear_walls([wall, same], CellPlanConfig())) == 1
+    for other in (short, replace(same, p2_xy=(2.14, 0.008)), replace(same, p2_xy=(2.6, 0.03))):
+        assert len(_merge_collinear_walls([wall, other], CellPlanConfig())) == 2
+
+
+def test_sparse_thickness_votes_require_agreement():
+    from laserscanverter.geometry.hysac_fit import _thickness_consensus
+
+    assert _thickness_consensus([0.24, 0.34]) is None
+    assert _thickness_consensus([0.24, 0.25, 0.35]) is None
+    assert _thickness_consensus([0.24, 0.30]) == pytest.approx(0.27)
+
+
+def test_cluttered_door_stays_unexported_and_flagged():
+    profiler, bev = _stage2_profile("cabinet", probability=0.97)
+    logs = []
+    assert not extract_wall_openings(profiler, bev, candidate_log=logs)
+    assert any(c.rejection_code == "REJECT_FG_OCCLUDED" and c.needs_review for c in logs)

@@ -30,6 +30,7 @@ from laserscanverter.geometry.hysac_fit import (
     HysacConfig,
     _sample_bev_prob,
     _sample_bev_prob_strip_max,
+    _thickness_consensus,
     _xy_to_bev_ij,
     consolidate_wall_centerlines,
     is_perimeter_rail_transition,
@@ -2292,8 +2293,8 @@ def _propagate_wall_thickness(walls: list[WallSegment], cfg: CellPlanConfig) -> 
                 continue
             seen.update(w.source_face_ids)
             values.append(w.thickness_m)
-        if len(values) >= 2 and np.ptp(np.percentile(values, [25, 75])) <= 0.060:
-            median = float(np.median(values))
+        median = _thickness_consensus(values)
+        if median is not None:
             # Match the existing facade reveal floor. Never inflate thin evidence.
             if not external or median >= min(0.20, cfg.default_exterior_thickness_m):
                 consensus[external] = median
@@ -2310,17 +2311,28 @@ def _propagate_wall_thickness(walls: list[WallSegment], cfg: CellPlanConfig) -> 
                 w.z_bottom_m, v.z_bottom_m
             ):
                 continue
-            if (
-                min(math.dist(a, b) for a in (w.p1_xy, w.p2_xy) for b in (v.p1_xy, v.p2_xy))
-                > cfg.join_tol_m
-            ):
+            # Propagate only across an end-to-end join, never along overlapping duplicates.
+            distance, i_end, j_end = min(
+                (math.dist(a, b), i_end, j_end)
+                for i_end, a in enumerate((w.p1_xy, w.p2_xy))
+                for j_end, b in enumerate((v.p1_xy, v.p2_xy))
+            )
+            if distance > cfg.join_tol_m:
                 continue
-            d = np.subtract(w.p2_xy, w.p1_xy)
-            e = np.subtract(v.p2_xy, v.p1_xy)
-            if abs(float(d @ e)) > math.cos(math.radians(cfg.merge_max_angle_deg)) * np.linalg.norm(
+            d = np.subtract(w.p2_xy, w.p1_xy) * (1 - 2 * i_end)
+            e = np.subtract(v.p2_xy, v.p1_xy) * (1 - 2 * j_end)
+            if float(d @ e) >= -math.cos(math.radians(cfg.merge_max_angle_deg)) * np.linalg.norm(
                 d
             ) * np.linalg.norm(e):
-                local.append(v.thickness_m)
+                continue
+            # Thin returns at a facade can belong to glazing or a partition.
+            if (
+                w.is_external
+                and v.thickness_m < min(0.20, cfg.default_exterior_thickness_m)
+                and not set(w.source_face_ids).intersection(v.source_face_ids)
+            ):
+                continue
+            local.append(v.thickness_m)
         source: ThicknessSource
         if local:
             if np.ptp(local) > cfg.merge_max_thickness_diff_m:
@@ -2398,10 +2410,37 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                         )
                         / l_chord
                     )
+                    # Snapping a single endpoint by millimetres can rotate a short
+                    # fragment several degrees. Accept a shared fit or two unmeasured
+                    # closure segments. Keep junctions and independently fitted turns.
+                    synthetic_pair = (
+                        not wi.source_face_ids
+                        and not wj.source_face_ids
+                        and wi.fit_rmse_m is None
+                        and wj.fit_rmse_m is None
+                        and wi.thickness_source == "prior_default"
+                    )
+                    short_jitter = (
+                        len(incident) == 2
+                        and min(l1, l2) <= 0.15
+                        and max(l1, l2) >= 0.50
+                        and (
+                            synthetic_pair
+                            or (
+                                bool(wi.source_face_ids)
+                                and wi.source_face_ids == wj.source_face_ids
+                            )
+                        )
+                        and defl <= 0.005
+                        and abs(wi.thickness_m - wj.thickness_m) < 1e-6
+                        and math.dist(p_shared, wj.p1_xy if end_j == 0 else wj.p2_xy) < 1e-6
+                    )
                     if not should_snap_faces(
                         ang_deg,
                         defl,
-                        max_angle_deg=config.merge_max_angle_deg,
+                        max_angle_deg=max(config.merge_max_angle_deg, 4.0)
+                        if short_jitter
+                        else config.merge_max_angle_deg,
                         max_p95_m=config.merge_max_p95_m,
                     ):
                         continue
