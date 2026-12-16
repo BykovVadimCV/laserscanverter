@@ -722,6 +722,7 @@ def extract_hysac_wall_faces(
         return ()
 
     cand_idx = cand_idx[ok_bev]
+    cand_xy = cand_xy[ok_bev]
     i_bev = i_bev[ok_bev]
     j_bev = j_bev[ok_bev]
     # Semantic wall + opening probability P_struct = 3x3 max-pooled prob[2..5] (+/- 2 cm tolerance).

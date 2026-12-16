@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import ndimage
@@ -17,6 +17,7 @@ from laserscanverter.contracts import (
     PointChunk,
     SemanticBEVBundle,
     WallSegment,
+    WallTopologyGraph,
 )
 from laserscanverter.geometry.hysac_fit import _sample_bev_prob, _sample_bev_prob_strip_max
 from laserscanverter.preprocess.level_isolation import sample_wall_heights
@@ -150,6 +151,8 @@ class StreamingOpeningProfiler:
         self._wall_counts: list[np.ndarray] = []
         self._wall_depth_sum: list[np.ndarray] = []
         self._fg_occ: list[np.ndarray] = []
+        self._passage: dict[int, np.ndarray] = {}
+        self._pane_grids: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
         px = cfg.pixel_m
         for wall in walls:
@@ -257,6 +260,17 @@ class StreamingOpeningProfiler:
             self._wall_counts.append(np.zeros((n_u, n_z), dtype=np.uint32))
             self._wall_depth_sum.append(np.zeros((n_u, n_z), dtype=np.float32))
             self._fg_occ.append(np.zeros((n_u, n_z), dtype=bool))
+            if (
+                wall.unsupported_closure
+                and wall.is_external
+                and wall.arc_radius_m is None
+                and not wall.has_sloped_ceiling
+                and wall.z_top_m - wall.z_bottom_m >= 2.0
+            ):
+                self._passage[wall.wall_id] = np.zeros((int(length_m / 0.1), 8), dtype=np.int64)
+            if wall.is_external and wall.arc_radius_m is None:
+                shape = ((n_u + 4) // 5, (n_z + 4) // 5)
+                self._pane_grids[wall.wall_id] = (np.zeros(shape), np.zeros(shape, dtype=np.uint32))
 
         self._lut_origin_xy = (0.0, 0.0)
         self._lut_mask = np.zeros((1, 1), dtype=bool)
@@ -372,6 +386,9 @@ class StreamingOpeningProfiler:
             abs_sel = abs_d[in_fg_or_wall]
             z_sel = cand[in_fg_or_wall, 2]
 
+            passage = self._passage.get(cw.wall.wall_id)
+            if passage is not None:
+                _accumulate_passage(passage, cw.wall, u_sel, d_sel, z_sel)
             iu = np.clip(np.floor(u_sel / px).astype(np.int32), 0, cw.n_u - 1)
             iz = np.floor((z_sel - cw.z_origin_m) / px).astype(np.int32)
             iz_ok = (iz >= 0) & (iz < cw.n_z)
@@ -382,6 +399,13 @@ class StreamingOpeningProfiler:
             d_sel = d_sel[iz_ok]
             abs_sel = abs_sel[iz_ok]
 
+            # Keep exterior returns beyond the original wall band. A coarse grid
+            # gives each patch one vote, independent of local scan density.
+            grid = self._pane_grids.get(cw.wall.wall_id)
+            if grid is not None:
+                bins = (iu // 5, iz // 5)
+                np.add.at(grid[0], bins, d_sel)
+                np.add.at(grid[1], bins, 1)
             in_wall = abs_sel <= cw.wall_half_m
             if np.any(in_wall):
                 np.add.at(self._wall_counts[w_idx], (iu[in_wall], iz[in_wall]), 1)
@@ -1043,7 +1067,20 @@ def extract_wall_openings(
                 trace.record(c_slice, "REJECT_OVERLAP_DEDUP")
                 continue
 
+            pane = None
+            if kind == "window" and cw.wall.wall_id in profiler._pane_grids:
+                pane = _pane_plane(
+                    profiler._pane_grids[cw.wall.wall_id],
+                    5 * px,
+                    u_start,
+                    u_end,
+                    z_sill - cw.z_origin_m,
+                    z_head - cw.z_origin_m,
+                )
+                if pane is not None:
+                    pane += cw.wall.body_offset_m
             elem = OpeningElement(
+                pane_offset_m=pane,
                 opening_id=len(openings) + len(wall_emitted),
                 host_wall_id=cw.wall.wall_id,
                 kind=kind,
@@ -1076,6 +1113,148 @@ def extract_wall_openings(
             )
             wall_emitted.append(elem)
 
+        passage = profiler._passage.get(cw.wall.wall_id)
+        if passage is not None and not wall_emitted:
+            for start, end in _clear_spans(passage):
+                if end - start + 1e-8 < cfg.min_open_width_m:
+                    continue
+                op = OpeningElement(
+                    len(openings) + len(wall_emitted),
+                    cw.wall.wall_id,
+                    "full_opening",
+                    start,
+                    end,
+                    cw.wall.z_bottom_m,
+                    cw.wall.z_top_m,
+                    0.5,
+                    "floor_continuity",
+                    (),
+                    needs_review=True,
+                )
+                span = slice(int(start / px), int(math.ceil(end / px)))
+                trace.record(span, opening=op)
+                wall_emitted.append(op)
         openings.extend(wall_emitted)
 
     return tuple(openings)
+
+
+def _pane_plane(
+    grid: tuple[np.ndarray, np.ndarray], step: float, u0: float, u1: float, z0: float, z1: float
+) -> float | None:
+    """Robust plane proxy from the central glazing area, excluding jambs and sill."""
+    sums, counts = grid
+    u, z = [(np.arange(n) + 0.5) * step for n in counts.shape]
+    patch = np.ix_((u > u0 + step) & (u < u1 - step), (z > z0 + step) & (z < z1 - step))
+    count = counts[patch]
+    valid = count >= 2
+    if valid.sum() < max(12, 0.30 * valid.size):
+        return None
+    depths = sums[patch][valid] / count[valid]
+    # Choose the densest band before taking the median. A partial sill
+    # or foreground object biases the median of all occupied patches.
+    ordered = np.sort(depths)
+    ends = np.searchsorted(ordered, ordered + 0.09, side="right")
+    first = int(np.argmax(ends - np.arange(len(ordered))))
+    good = (depths >= ordered[first]) & (depths <= ordered[first] + 0.09)
+    valid[valid] = good
+    if good.mean() < 0.65 or min(valid.any(axis=0).mean(), valid.any(axis=1).mean()) < 0.6:
+        return None
+    return float(np.median(depths[good]))
+
+
+def reconcile_facade_windows(graph: WallTopologyGraph) -> WallTopologyGraph:
+    """Keep reference axes fixed. Only enlarge provisional hosts with repeated evidence."""
+    faces = {f.face_id: f for f in graph.face_candidates}
+    walls = []
+    notes = list(graph.warnings)
+    for wall in graph.walls:
+        if not wall.is_external or wall.arc_radius_m is not None:
+            walls.append(wall)
+            continue
+        group = [faces[k] for k in wall.source_face_ids if k in faces]
+        # A weak same-facing pair can be glass and trim. Avoid applying this
+        # rule to interior partitions where normal direction is ambiguous.
+        weak = wall.thickness_source == "twin_face_measured" and any(
+            a.paired_face_id == b.face_id
+            and np.dot(a.normal_xy, b.normal_xy) > 0.98
+            and min(a.tile_support_frac, b.tile_support_frac) < 0.5
+            for a in group
+            for b in group
+            if a != b
+        )
+        if weak:
+            wall = replace(wall, thickness_source="prior_default", fit_rmse_m=None)
+            notes.append(f"Wall {wall.wall_id}: weak same-facing exterior pair")
+        offsets = [
+            o.pane_offset_m - wall.body_offset_m
+            for o in graph.openings
+            if o.host_wall_id == wall.wall_id and o.pane_offset_m is not None
+        ]
+        if wall.thickness_source == "prior_default" and len(offsets) >= 2 and group:
+            # Determine the room side from observed face normals, independently
+            # of the window estimates. Never grow into the room.
+            delta = np.subtract(wall.p2_xy, wall.p1_xy)
+            normal = np.array([-delta[1], delta[0]]) / max(np.linalg.norm(delta), 1e-9)
+            votes = [float(normal @ f.normal_xy) for f in group if f.tile_support_frac >= 0.3]
+            if votes and min(votes) * max(votes) > 0 and min(map(abs, votes)) > 0.95:
+                outward = -math.copysign(1.0, votes[0])
+                depths = np.asarray(offsets) * outward
+                extent = float(depths.max()) + 0.05
+                extra = extent - wall.thickness_m / 2
+                if (
+                    depths.min() > 0.05
+                    and np.ptp(depths) <= 0.16
+                    and extra > 0
+                    and wall.thickness_m + extra <= 0.60
+                ):
+                    center = wall.body_offset_m + outward * extra / 2
+                    width = wall.thickness_m + extra
+                    wall = replace(
+                        wall,
+                        thickness_m=width,
+                        left_face_offset_m=center + width / 2,
+                        right_face_offset_m=center - width / 2,
+                        fit_rmse_m=None,
+                    )
+                    notes.append(
+                        f"Wall {wall.wall_id}: provisional exterior depth from window returns"
+                    )
+        walls.append(wall)
+    hosts = {w.wall_id: w for w in walls}
+    openings = []
+    for op in graph.openings:
+        host = hosts[op.host_wall_id]
+        if (
+            op.pane_offset_m is not None
+            and abs(op.pane_offset_m - host.body_offset_m) + 0.04 > host.thickness_m / 2 + 1e-7
+        ):
+            op = replace(op, needs_review=True)
+            notes.append(f"Window {op.opening_id}: plane outside host. Retained centered placement")
+        openings.append(op)
+    return replace(graph, walls=tuple(walls), openings=tuple(openings), warnings=tuple(notes))
+
+
+def _accumulate_passage(
+    grid: np.ndarray, wall: WallSegment, u: np.ndarray, d: np.ndarray, z: np.ndarray
+) -> None:
+    """Require floor returns across and beyond both wall faces in each 10 cm strip."""
+    half = wall.thickness_m / 2
+    col = np.floor(u / 0.1).astype(int)
+    nearby = (col >= 0) & (col < len(grid)) & (np.abs(d) < half + 0.10)
+    depth = np.searchsorted([-half, -half / 2, 0, half / 2, half], d)
+    floor = nearby & (np.abs(z - wall.z_bottom_m) < 0.035)
+    np.add.at(grid, (col[floor], depth[floor]), 1)
+    ceiling = nearby & (np.abs(d) < half) & (np.abs(z - wall.z_top_m) < 0.05)
+    blocked = nearby & (z > wall.z_bottom_m + 0.05) & (z < wall.z_top_m - 0.06)
+    np.add.at(grid[:, 6], col[ceiling], 1)
+    np.add.at(grid[:, 7], col[blocked], 1)
+
+
+def _clear_spans(grid: np.ndarray) -> list[tuple[float, float]]:
+    # Missing data never counts as clearance. Keep the host ends and require
+    # a continuous floor, an observed ceiling and no body-height returns.
+    clear = (grid[:, :6] >= 2).all(axis=1) & (grid[:, 6] >= 3) & (grid[:, 7] == 0)
+    clear[:1] = False
+    clear[-1:] = False
+    return [(r.start * 0.1, r.stop * 0.1) for r in _runs(clear) if r.stop - r.start >= 5]

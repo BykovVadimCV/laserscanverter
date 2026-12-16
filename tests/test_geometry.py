@@ -3213,3 +3213,79 @@ def test_partition_labels_follow_open_paths():
         edges[e.edge_id] = False
     labels = _room_components(arr, active, edges)
     assert labels[link.cell_left] == labels[link.cell_right]
+
+
+def test_hysac_excludes_out_of_raster_voxels_before_height_lookup():
+    env = _make_envelope(-1.0, -1.0, 6.0, 6.0)
+    prob, _ = _make_synthetic_bev((0.0, 0.0), 3.0, 3.0, default_class=0)
+    bev = _wrap_semantic_bev(prob, (0.0, 0.0))
+    xyz = np.array([(x, 1.0, 1.0) for x in (-0.5, 0.5, 1.0, 1.5, 4.0)])
+    field = _make_voxel_field(xyz, np.tile([0.0, 1.0, 0.0], (len(xyz), 1)))
+    assert extract_hysac_wall_faces(field, bev, env) == ()
+
+
+def test_closure_cost_preserves_supported_openings_and_short_joins():
+    from laserscanverter.geometry.cellplan_milp import _closure_penalty
+
+    blank = np.zeros(100)
+    assert _closure_penalty(1.88, blank, blank) > 0
+    assert _closure_penalty(0.24, blank, blank) == 0
+    assert _closure_penalty(1.88, blank, np.ones(100)) == 0
+    assert _closure_penalty(1.88, np.ones(100), blank) == 0
+
+
+def test_pane_plane_rejects_sparse_and_mixed_returns():
+    from laserscanverter.geometry.openings_uz import _pane_plane
+
+    sums = np.full((20, 20), -0.6)
+    counts = np.full((20, 20), 3)
+
+    def fit():
+        return _pane_plane((sums, counts), 0.1, 0, 2, 0, 2)
+
+    assert fit() == pytest.approx(-0.20)
+    sums[:10] = 0.45
+    assert fit() is None
+    counts[:16] = 0
+    assert fit() is None
+
+
+def test_floor_continuity_requires_opposite_sides_and_clear_headroom():
+    from laserscanverter.geometry.openings_uz import _accumulate_passage, _clear_spans
+
+    wall = WallSegment(
+        0,
+        (0.0, 0.0),
+        (1.0, 0.0),
+        0.35,
+        "prior_default",
+        0.0,
+        2.8,
+        True,
+        0.175,
+        -0.175,
+        None,
+        None,
+        None,
+        (),
+        0.0,
+        None,
+        0.1,
+        unsupported_closure=True,
+    )
+    grid = np.zeros((10, 8), dtype=np.int64)
+    u, d, z = np.meshgrid(
+        np.arange(0.05, 1, 0.1), [-0.23, -0.13, -0.04, 0.04, 0.13, 0.23], [0.0, 0.0, 2.8]
+    )
+
+    def add(mask):
+        _accumulate_passage(grid, wall, u[mask], d[mask], z[mask])
+
+    add(d < 0.175)
+    assert _clear_spans(grid) == []
+    add(d >= 0.175)
+    assert np.array(_clear_spans(grid)) == pytest.approx(np.array([[0.1, 0.9]]))
+    _accumulate_passage(grid, wall, np.array([0.45]), np.array([0.0]), np.array([1.0]))
+    assert _clear_spans(grid) == []
+    grid[:, 6:] = 0
+    assert _clear_spans(grid) == []

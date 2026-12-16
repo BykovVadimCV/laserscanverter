@@ -37,7 +37,11 @@ from laserscanverter.geometry.cellplan_milp import (
     solve_cellplan_milp,
 )
 from laserscanverter.geometry.hysac_fit import extract_hysac_wall_faces, fit_curved_bay_arcs
-from laserscanverter.geometry.openings_uz import StreamingOpeningProfiler, extract_wall_openings
+from laserscanverter.geometry.openings_uz import (
+    StreamingOpeningProfiler,
+    extract_wall_openings,
+    reconcile_facade_windows,
+)
 from laserscanverter.ingest.stream import E57Stream
 from laserscanverter.perception.bev_raster import rasterize_level_bev
 from laserscanverter.perception.infer_bev import infer_bev
@@ -434,7 +438,9 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                         ),
                         encoding="utf-8",
                     )
-                final_graph = dataclasses.replace(graph, openings=openings)
+                final_graph = reconcile_facade_windows(
+                    dataclasses.replace(graph, openings=openings)
+                )
                 final_graphs.append(final_graph)
                 if config.debug_dir is not None:
                     _save_debug_topology(

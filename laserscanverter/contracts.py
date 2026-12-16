@@ -627,6 +627,7 @@ JunctionKind = Literal["L", "T", "X"]
 OpeningKind = Literal["door", "window", "full_opening"]
 OpeningSource = Literal[
     "density_drop",
+    "floor_continuity",
     "jamb_recess",
     "jamb_recess+pano",
     "pano_prior_only",
@@ -686,6 +687,7 @@ class WallSegment:
     mean_entropy: float
     has_sloped_ceiling: bool = False
     raw_wall_ids: tuple[int, ...] = ()
+    unsupported_closure: bool = False
 
     @property
     def body_offset_m(self) -> float:
@@ -807,8 +809,14 @@ class OpeningElement:
     source: OpeningSource
     panorama_image_ids: tuple[int, ...]
     needs_review: bool = False
+    # Signed along the left normal of the fixed wall axis, in metres.
+    pane_offset_m: float | None = None
 
     def __post_init__(self) -> None:
+        if self.pane_offset_m is not None and (
+            self.kind != "window" or not np.isfinite(self.pane_offset_m)
+        ):
+            raise ValueError("Only windows accept a finite pane offset")
         if self.u_end_m <= self.u_start_m:
             raise ValueError(
                 f"OpeningElement {self.opening_id}: u_end_m={self.u_end_m} <= {self.u_start_m}"

@@ -1723,6 +1723,13 @@ def _solver_outcome(
     return result.x, gap, ()
 
 
+def _closure_penalty(length: float, wall: np.ndarray, opening: np.ndarray) -> float:
+    if length < 0.75 or not wall.size or np.mean(opening >= 0.3) >= 0.15:
+        return 0.0
+    weak = float(np.mean(np.maximum(wall, opening) < 0.30))
+    return min(0.8, 0.4 * length * weak) if weak >= 0.7 else 0.0
+
+
 def _local_twin_fit(
     wall: WallSegment, faces: dict[int, WallFaceCandidate], bev: SemanticBEVBundle
 ) -> WallSegment:
@@ -2010,6 +2017,7 @@ def solve_cellplan_milp(
     # 3. Thickness-band perpendicular-max semantic + HYSAC edge wall costs.
     edge_entropies = np.zeros(n_edges, dtype=np.float64)
     edge_hysac_cov = np.zeros(n_edges, dtype=np.float64)
+    closure_penalties = np.zeros(n_edges, dtype=np.float64)
     edge_best_sid: dict[int, int] = {}
 
     for edge in arrangement.edges:
@@ -2084,7 +2092,11 @@ def solve_cellplan_milp(
         else:
             s_wall = 0.0
 
-        cost_vec[n_cells + edge.edge_id] = (
+        # Preserve short corner joins, real openings and observed partitions.
+        # A long extrapolation across weak semantics needs independent support.
+        if best_cov == 0 and e_len >= 0.75 and ts.size and not np.any(i_pano_u):
+            closure_penalties[edge.edge_id] = _closure_penalty(e_len, p_wall_u, p_open_u)
+        cost_vec[n_cells + edge.edge_id] = closure_penalties[edge.edge_id] + (
             cfg.edge_cost_scale * edge.length_m * (cfg.tau_edge - s_wall)
         )
         if edge_diagnostics is not None:
@@ -2197,6 +2209,11 @@ def solve_cellplan_milp(
         arrangement, active_cells, active_edges, edge_hysac_cov, envelope, cfg
     )
 
+    for eid in np.flatnonzero(active_edges & (closure_penalties > 0)):
+        warnings = (
+            *warnings,
+            f"Unsupported closure on edge {eid} ({arrangement.edges[eid].length_m:.2f} m)",
+        )
     if selection_diagnostics is not None:
         # A compact replay record separates solver choices from cleanup choices. No raw
         # points or dense network probability maps are stored in this debug artifact.
@@ -2225,6 +2242,7 @@ def solve_cellplan_milp(
                         "cell_right": e.cell_right,
                         "cost": float(cost_vec[n_cells + e.edge_id]),
                         "hysac_coverage": float(edge_hysac_cov[e.edge_id]),
+                        "closure_penalty": float(closure_penalties[e.edge_id]),
                         "source_segment_ids": sorted(e.source_segment_ids),
                         "source_face_ids": sorted(
                             {
@@ -2289,7 +2307,7 @@ def solve_cellplan_milp(
         best_sid = edge_best_sid.get(
             edge.edge_id, min(edge.source_segment_ids) if edge.source_segment_ids else -1
         )
-        if best_sid >= 0:
+        if best_sid >= 0 and not closure_penalties[edge.edge_id]:
             meta_s = seg_meta[best_sid]
             thickness = float(meta_s["thickness_m"])
             left_off = float(meta_s["left_face_offset_m"])
@@ -2352,6 +2370,7 @@ def solve_cellplan_milp(
                 source_face_ids=src_fids,
                 tile_support_frac=tsup,
                 fit_rmse_m=rmse if tsup > 0 else None,
+                unsupported_closure=bool(closure_penalties[edge.edge_id]),
                 mean_entropy=float(edge_entropies[edge.edge_id]),
             )
         )
@@ -2541,6 +2560,8 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                     if abs(wi.body_offset_m) > 1e-6 or abs(wj.body_offset_m) > 1e-6:
                         continue
                     if wi.is_external != wj.is_external:
+                        continue
+                    if wi.unsupported_closure or wj.unsupported_closure:
                         continue
                     same_source = wi.thickness_source == wj.thickness_source
                     # One consolidated rail can change from paired to inferred

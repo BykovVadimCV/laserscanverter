@@ -516,6 +516,7 @@ def _attach_opening_qa_pset(
             "OpeningID": int(opening.opening_id),
             "HostWallID": int(opening.host_wall_id),
             "OpeningSource": str(opening.source),
+            **({"PaneOffsetM": opening.pane_offset_m} if opening.pane_offset_m is not None else {}),
             "NeedsReview": opening.needs_review,
             "Confidence": float(round(opening.confidence, 4)),
             "PanoramaCount": int(len(opening.panorama_image_ids)),
@@ -967,14 +968,23 @@ def export_ifc4_archicad(
                 )
                 filling_el.OverallWidth = open_w
                 filling_el.OverallHeight = open_h
+                lining_depth = wall.thickness_m
+                window_panel = None
+                center = 0.0
+                if opening.pane_offset_m is not None and wall.arc_radius_m is None:
+                    candidate = opening.pane_offset_m - wall.body_offset_m
+                    if abs(candidate) + 0.04 <= wall.thickness_m / 2 + 1e-7:
+                        center = candidate
+                        lining_depth = 0.08
+                        window_panel = [{"FrameDepth": 0.05}]
                 filling_el.ObjectPlacement = _create_relative_placement(
                     ifc_file,
                     opening_el.ObjectPlacement,
-                    (0.0, float(-0.5 * wall.thickness_m), 0.0),
+                    (0.0, float(center - 0.5 * lining_depth), 0.0),
                     yaw_rad=0.0,
                 )
                 lining_dict = {
-                    "LiningDepth": float(wall.thickness_m),
+                    "LiningDepth": float(lining_depth),
                     "LiningThickness": 0.05,
                     "LiningOffset": 0.0,
                 }
@@ -988,8 +998,13 @@ def export_ifc4_archicad(
                         lining_properties=lining_dict,
                     )
                 else:
+                    if window_panel is not None:
+                        # IfcOpenShell references panel offset from the end of
+                        # the lining. Center the 50 mm frame in the 80 mm lining.
+                        lining_dict["LiningToPanelOffsetY"] = -0.015
                     fill_rep = api["geometry"].add_window_representation(
                         ifc_file,
+                        panel_properties=window_panel,
                         context=body_ctx,
                         overall_width=open_w,
                         overall_height=open_h,
@@ -1010,7 +1025,7 @@ def export_ifc4_archicad(
                     api,
                     filling_el,
                     is_door=is_door,
-                    lining_depth_m=wall.thickness_m,
+                    lining_depth_m=lining_depth,
                 )
                 _attach_opening_qa_pset(ifc_file, api, filling_el, opening)
 

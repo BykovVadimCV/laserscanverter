@@ -555,3 +555,62 @@ def test_offset_wall_and_door_share_material_center(tmp_path):
     )
     opening = model.by_type("IfcOpeningElement")[0]
     assert opening.ObjectPlacement.RelativePlacement.Location.Coordinates[1] == pytest.approx(0.06)
+
+
+def test_facade_window_depth_and_fixed_room_side(tmp_path):
+    from dataclasses import replace
+
+    from laserscanverter.contracts import WallFaceCandidate
+    from laserscanverter.geometry.openings_uz import reconcile_facade_windows
+
+    ifc = pytest.importorskip("ifcopenshell")
+    w = replace(_make_wall(0, (0.0, 0.0), (4.0, 0.0), thickness_m=0.08), source_face_ids=(0, 1))
+    faces = tuple(
+        WallFaceCandidate(
+            i,
+            (0.0, y),
+            (4.0, y),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            100,
+            0.01,
+            s,
+            "adaptive_relative",
+            0.8,
+            1 - i,
+        )
+        for i, (y, s) in enumerate(((0.04, 0.9), (-0.04, 0.23)))
+    )
+    ops = tuple(
+        OpeningElement(
+            i, 0, "window", x, x + 1.0, 0.8, 2.2, 0.95, "density_drop", (), pane_offset_m=d
+        )
+        for i, (x, d) in enumerate(((0.5, -0.2), (2.0, -0.29)))
+    )
+    graph = WallTopologyGraph(
+        "1.0", 0, "L1", (0.0, 0.0, 0.0), (w,), (), ops, (), faces, 0, 0.0, 1, 0.0, 0.004, ()
+    )
+    result = reconcile_facade_windows(graph)
+    host = result.walls[0]
+    assert host.thickness_source == "prior_default" and host.needs_review
+    assert host.left_face_offset_m == pytest.approx(0.04)
+    assert host.right_face_offset_m == pytest.approx(-0.34)
+    assert host.p1_xy == w.p1_xy
+    single = reconcile_facade_windows(replace(graph, openings=ops[:1]))
+    assert single.walls[0].thickness_m == 0.08 and single.openings[0].needs_review
+    interior = reconcile_facade_windows(
+        replace(graph, walls=(replace(w, is_external=False),), openings=())
+    )
+    assert interior.walls[0].thickness_source == "twin_face_measured"
+    model = ifc.open(
+        str(export_ifc4_archicad((result,), _make_manifest(), tmp_path / "facade.ifc"))
+    )
+    for window, op in zip(model.by_type("IfcWindow"), ops, strict=True):
+        y = window.ObjectPlacement.RelativePlacement.Location.Coordinates[1]
+        rep = next(
+            r for r in window.Representation.Representations if r.RepresentationIdentifier == "Body"
+        )
+        glass = next(item for item in rep.Items if item.Depth == pytest.approx(0.01))
+        center = glass.Position.Location.Coordinates[1] + glass.Depth / 2
+        assert host.body_offset_m + y + center == pytest.approx(op.pane_offset_m)
