@@ -28,6 +28,7 @@ from laserscanverter.contracts import (
 from laserscanverter.geometry.hysac_fit import (
     CurvedBayArc,
     HysacConfig,
+    _is_valid_twin_pair,
     _sample_bev_prob,
     _sample_bev_prob_strip_max,
     _thickness_consensus,
@@ -1164,7 +1165,7 @@ def _split_wall_at_height_steps(
     n = min(200, max(5, math.ceil(length / 0.10)))
     du = length / n
     u = (np.arange(n) + 0.5) * du
-    xy = p1 + u[:, None] * direction
+    xy = p1 + u[:, None] * direction + normal * wall.body_offset_m
     profile = sample_wall_heights(
         envelope, xy, normal, wall.thickness_m, config.wall_room_height_offset_m
     )
@@ -1722,6 +1723,113 @@ def _solver_outcome(
     return result.x, gap, ()
 
 
+def _local_twin_fit(
+    wall: WallSegment, faces: dict[int, WallFaceCandidate], bev: SemanticBEVBundle
+) -> WallSegment:
+    """Recheck a merged partition against the faces covering this particular span."""
+    if (
+        wall.is_external
+        or wall.arc_radius_m is not None
+        or wall.thickness_source != "twin_face_measured"
+    ):
+        return wall
+    group = [faces[i] for i in wall.source_face_ids if i in faces]
+    if len(group) < 2 or not any(f.paired_face_id in wall.source_face_ids for f in group):
+        return wall
+    p = np.asarray(wall.p1_xy)
+    delta = np.subtract(wall.p2_xy, p)
+    length = float(np.linalg.norm(delta))
+    if length < 0.50:
+        return wall
+    u = delta / length
+    n = np.array([-u[1], u[0]])
+    cfg = HysacConfig()
+    spans = {}
+    for f in group:
+        xy = np.asarray([f.p1_xy, f.p2_xy]) - p
+        along = xy @ u
+        lo, hi = max(0.0, float(along.min())), min(length, float(along.max()))
+        if hi <= lo or abs(float(f.normal_xy @ n)) < math.cos(math.radians(cfg.twin_max_angle_deg)):
+            continue
+        depth = xy @ n
+        slope = float((depth[1] - depth[0]) / (along[1] - along[0]))
+        spans[f.face_id] = (lo, hi, float(depth[0] - slope * along[0]), slope)
+    # Keep an existing local pair. A disjoint short return must not determine
+    # the width of a different stretch of the same arrangement line.
+    options = []
+    for i, a in enumerate(group):
+        if a.face_id not in spans:
+            continue
+        for b in group[i + 1 :]:
+            if b.face_id not in spans:
+                continue
+            l1, h1, d1, s1 = spans[a.face_id]
+            l2, h2, d2, s2 = spans[b.face_id]
+            lo, hi = max(l1, l2), min(h1, h2)
+            if hi <= lo:
+                continue
+            if a.paired_face_id == b.face_id or b.paired_face_id == a.face_id:
+                return wall
+            if (
+                hi - lo < max(cfg.twin_min_overlap_m, 0.60 * length)
+                or min(a.tile_support_frac, b.tile_support_frac) < 0.50
+                or max(a.fit_rmse_m, b.fit_rmse_m) > 0.015
+                or min(a.z_max_m, b.z_max_m, wall.z_top_m)
+                - max(a.z_min_m, b.z_min_m, wall.z_bottom_m)
+                < 1.0
+                or float(np.dot(a.normal_xy, b.normal_xy))
+                > -math.cos(math.radians(cfg.twin_max_angle_deg))
+            ):
+                continue
+            mid = (lo + hi) / 2
+            da, db = d1 + s1 * mid, d2 + s2 * mid
+            width = abs(da - db)
+            if (
+                da * db >= 0
+                or da * float(n @ a.normal_xy) <= 0
+                or db * float(n @ b.normal_xy) <= 0
+                or not cfg.twin_min_sep_m <= width <= cfg.twin_max_sep_m
+                or abs(s1 - s2) * (hi - lo) > 0.05
+                or min(abs(abs(da) - wall.thickness_m / 2), abs(abs(db) - wall.thickness_m / 2))
+                > 0.02
+            ):
+                continue
+            if _is_valid_twin_pair(p + da * n, u, n, p + db * n, width, lo, hi, bev, cfg):
+                options.append((a, b, da, db, (hi - lo) / length))
+    if len(options) != 1:
+        # No observed twin spans this stretch. Preserve the inherited size for
+        # continuity but prevent a second propagation or a consensus vote.
+        return replace(wall, thickness_source="neighbor_propagated")
+    a, b, da, db, coverage = options[0]
+    return replace(
+        wall,
+        thickness_m=abs(da - db),
+        left_face_offset_m=max(da, db),
+        right_face_offset_m=min(da, db),
+        source_face_ids=tuple(sorted((a.face_id, b.face_id))),
+        tile_support_frac=coverage * min(a.tile_support_frac, b.tile_support_frac),
+        fit_rmse_m=max(a.fit_rmse_m, b.fit_rmse_m),
+    )
+
+
+def _room_components(
+    arrangement: PlanarArrangement, cells: np.ndarray, edges: np.ndarray
+) -> np.ndarray:
+    """Assign a shared label to cells joined across inactive edges."""
+    links = [
+        (e.cell_left, e.cell_right)
+        for e in arrangement.edges
+        if not edges[e.edge_id]
+        and min(e.cell_left, e.cell_right) >= 0
+        and cells[e.cell_left]
+        and cells[e.cell_right]
+    ]
+    rows = [a for a, b in links]
+    cols = [b for a, b in links]
+    graph = sparse.csr_matrix((np.ones(len(links)), (rows, cols)), shape=(len(cells), len(cells)))
+    return sparse.csgraph.connected_components(graph, directed=False)[1]
+
+
 def solve_cellplan_milp(
     faces: Sequence[WallFaceCandidate],
     arcs: Sequence[CurvedBayArc],
@@ -2249,15 +2357,20 @@ def solve_cellplan_milp(
         )
 
     # 6. Post-MILP cleanup: collinear merging -> spur pruning -> height-step splitting.
-    originals = [replace(w, raw_wall_ids=(w.wall_id,)) for w in raw_walls]
+    by_id = {f.face_id: f for f in faces}
+    originals = [
+        _local_twin_fit(replace(w, raw_wall_ids=(w.wall_id,)), by_id, semantic_bev)
+        for w in raw_walls
+    ]
     walls_merged = _merge_collinear_walls(_propagate_wall_thickness(originals, cfg), cfg)
-    # Keep partitions between selected cells even when the merged axes miss a T contact.
+    # Protect actual room boundaries. Two active cells can belong to one room.
+    labels = _room_components(arrangement, active_cells, active_edges)
     partitions = {
         raw_by_edge[e.edge_id]
         for e in arrangement.edges
         if e.edge_id in raw_by_edge
-        and e.cell_left != e.cell_right
         and min(e.cell_left, e.cell_right) >= 0
+        and labels[e.cell_left] != labels[e.cell_right]
         and active_cells[e.cell_left]
         and active_cells[e.cell_right]
     }
@@ -2320,6 +2433,7 @@ def _propagate_wall_thickness(walls: list[WallSegment], cfg: CellPlanConfig) -> 
         for w in walls
         if w.thickness_source in ("twin_face_measured", "reveal_estimated")
         and w.arc_radius_m is None
+        and abs(w.body_offset_m) < 1e-6
         and w.fit_rmse_m is not None
         and w.fit_rmse_m <= 0.015
         and w.tile_support_frac >= 0.50
@@ -2423,13 +2537,27 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                     if i == j:
                         continue
                     wi, wj = current[i], current[j]
+                    # Averaging different reference offsets would erase a thickness step.
+                    if abs(wi.body_offset_m) > 1e-6 or abs(wj.body_offset_m) > 1e-6:
+                        continue
                     if wi.is_external != wj.is_external:
                         continue
                     same_source = wi.thickness_source == wj.thickness_source
+                    # One consolidated rail can change from paired to inferred
+                    # support across a junction. Keep a continuous opening host
+                    # only when its geometry and source group match exactly.
+                    same_rail = (
+                        len(wi.source_face_ids) >= 3
+                        and wi.source_face_ids == wj.source_face_ids
+                        and abs(wi.thickness_m - wj.thickness_m) < 1e-6
+                        and {wi.thickness_source, wj.thickness_source}
+                        == {"twin_face_measured", "neighbor_propagated"}
+                    )
                     if not same_source and not (
-                        len(incident) == 2
+                        (len(incident) == 2 or same_rail)
                         and "neighbor_propagated" in (wi.thickness_source, wj.thickness_source)
                         and "prior_default" not in (wi.thickness_source, wj.thickness_source)
+                        and "perimeter_consensus" not in (wi.thickness_source, wj.thickness_source)
                         and bool(wi.source_face_ids)
                         and wi.source_face_ids == wj.source_face_ids
                         and abs(wi.thickness_m - wj.thickness_m) <= 0.005
@@ -2488,8 +2616,8 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                         and math.dist(p_shared, wj.p1_xy if end_j == 0 else wj.p2_xy) < 1e-6
                     )
                     if not same_source and (
-                        min(l1, l2) >= 0.35
-                        or defl > 0.002
+                        (min(l1, l2) >= 0.35 and not same_rail)
+                        or defl > (1e-6 if same_rail else 0.002)
                         or math.dist(p_shared, wj.p1_xy if end_j == 0 else wj.p2_xy) > 1e-6
                     ):
                         continue
@@ -2629,6 +2757,9 @@ def align_duplex_perimeter_walls(
                 continue
             u1 = d1 / l1
             if abs(float(np.dot(u1, u2))) < cos_min:
+                continue
+            projected = sorted((float((p1 - q1) @ u1), float((p2 - q1) @ u1)))
+            if min(l1, projected[1]) - max(0.0, projected[0]) < 0.5 * min(l1, l2):
                 continue
             n1 = np.array([-u1[1], u1[0]], dtype=np.float64)
             mid2 = 0.5 * (p1 + p2)

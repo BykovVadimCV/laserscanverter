@@ -376,6 +376,8 @@ def _wall_footprint_coords(wall: WallSegment) -> np.ndarray:
         if length <= 1e-6:
             return np.empty((0, 2), dtype=np.float64)
         normal = np.array([-seg[1] / length, seg[0] / length], dtype=np.float64)
+        p1 += normal * wall.body_offset_m
+        p2 += normal * wall.body_offset_m
         return np.array(
             [
                 p1 - normal * half_t,
@@ -779,7 +781,7 @@ def export_ifc4_archicad(
                 attributes={
                     "LayerSetDirection": "AXIS2",
                     "DirectionSense": "POSITIVE",
-                    "OffsetFromReferenceLine": float(-0.5 * wall.thickness_m),
+                    "OffsetFromReferenceLine": float(wall.body_offset_m - 0.5 * wall.thickness_m),
                 },
             )
 
@@ -806,7 +808,7 @@ def export_ifc4_archicad(
                     height=height_m,
                     thickness=float(wall.thickness_m),
                     direction_sense="POSITIVE",
-                    offset=float(-0.5 * wall.thickness_m),
+                    offset=float(wall.body_offset_m - 0.5 * wall.thickness_m),
                 )
                 axis_poly = ifc_file.create_entity(
                     "IfcPolyline",
@@ -919,7 +921,7 @@ def export_ifc4_archicad(
                 opening_el.ObjectPlacement = _create_relative_placement(
                     ifc_file,
                     wall_el.ObjectPlacement,
-                    (float(opening.u_start_m), 0.0, z_rel),
+                    (float(opening.u_start_m), float(wall.body_offset_m), z_rel),
                     yaw_rad=0.0,
                 )
             else:

@@ -193,6 +193,8 @@ class StreamingOpeningProfiler:
                 delta = p2 - p1
                 u_vec = delta / length_m
                 n_vec = np.array([-u_vec[1], u_vec[0]], dtype=np.float64)
+                p1 += wall.body_offset_m * n_vec
+                p2 += wall.body_offset_m * n_vec
                 col_xy = p1[None, :] + u_centers[:, None] * u_vec[None, :]
                 col_normals = np.broadcast_to(n_vec, (n_u, 2)).copy()
                 pad = fg_outer + 0.05

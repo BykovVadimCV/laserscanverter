@@ -688,6 +688,13 @@ class WallSegment:
     raw_wall_ids: tuple[int, ...] = ()
 
     @property
+    def body_offset_m(self) -> float:
+        """Signed offset of the material centre from the fixed wall reference axis."""
+        if self.arc_radius_m is not None:
+            return 0.0
+        return (self.left_face_offset_m + self.right_face_offset_m) / 2
+
+    @property
     def thickness_uncertainty_m(self) -> float:
         """Nominal review allowance by evidence type, not a calibrated confidence interval."""
         return {

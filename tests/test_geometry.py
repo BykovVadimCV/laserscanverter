@@ -3134,3 +3134,82 @@ def test_short_inferred_continuation_merges_without_overstating_measurement():
         replace(tail, thickness_m=0.23),
     ):
         assert len(_merge_collinear_walls([wall, other], CellPlanConfig())) == 2
+
+
+def test_local_twin_fit_uses_overlapping_face_and_preserves_reference():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _local_twin_fit
+
+    origin = (-1.0, -1.0)
+    prob, _ = _make_synthetic_bev(origin, 6.0, 3.0, default_class=2)
+    bev = _wrap_semantic_bev(prob, origin)
+
+    def face(i, start, stop, y, normal, pair):
+        return WallFaceCandidate(
+            i,
+            (start, y),
+            (stop, y),
+            (0.0, normal),
+            0.0,
+            2.8,
+            500,
+            0.004,
+            0.91,
+            "adaptive_relative",
+            0.92,
+            pair,
+        )
+
+    faces = {
+        0: face(0, 0.0, 3.0, -0.04, -1.0, 1),
+        1: face(1, 2.6, 3.0, 0.04, 1.0, 0),
+        2: face(2, 0.0, 1.9, 0.16, 1.0, None),
+    }
+    wall = replace(
+        _make_wall(0, (0.0, 0.0), (2.3, 0.0), thickness_m=0.08, is_external=False),
+        source_face_ids=(0, 1, 2),
+    )
+    fitted = _local_twin_fit(wall, faces, bev)
+    assert fitted.thickness_m == pytest.approx(0.2)
+    assert fitted.body_offset_m == pytest.approx(0.06)
+    assert fitted.source_face_ids == (0, 2)
+    assert fitted.p1_xy == wall.p1_xy and fitted.p2_xy == wall.p2_xy
+    profiler = StreamingOpeningProfiler((fitted,), _make_envelope(-1.0, -1.0, 5.0, 3.0))
+    assert profiler._compiled[0].p1 == pytest.approx([0.0, 0.06])
+    reverse = _local_twin_fit(replace(wall, p1_xy=wall.p2_xy, p2_xy=wall.p1_xy), faces, bev)
+    assert reverse.body_offset_m == pytest.approx(-0.06)
+    inherited = replace(wall, thickness_source="neighbor_propagated")
+    for bad in (
+        replace(faces[2], p2_xy=(0.5, 0.16)),
+        replace(faces[2], normal_xy=(0.0, -1.0)),
+        replace(faces[2], fit_rmse_m=0.04),
+        replace(faces[2], tile_support_frac=0.3),
+    ):
+        assert _local_twin_fit(wall, {**faces, 2: bad}, bev) == inherited
+    assert _local_twin_fit(wall, {**faces, 1: replace(faces[1], p1_xy=(0.0, 0.04))}, bev) == wall
+    unseen = replace(bev, seen_mask=np.zeros_like(bev.seen_mask))
+    assert _local_twin_fit(wall, faces, unseen) == inherited
+
+
+def test_partition_labels_follow_open_paths():
+    from laserscanverter.geometry.cellplan_milp import _room_components
+
+    ring = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]
+    arr = build_exact_2d_arrangement(
+        list(zip(ring, ring[1:] + ring[:1], strict=True))
+        + [((1.0, 0.0), (1.0, 2.0)), ((0.0, 1.0), (2.0, 1.0))],
+        extend_m=0.0,
+    )
+    active = np.ones(len(arr.cells), dtype=bool)
+    edges = np.ones(len(arr.edges), dtype=bool)
+    inside = [e for e in arr.edges if min(e.cell_left, e.cell_right) >= 0]
+    assert len(inside) == 4
+    link = inside[0]
+    assert len(set(_room_components(arr, active, edges))) == 4
+    for e in inside[1:]:
+        edges[e.edge_id] = False
+    labels = _room_components(arr, active, edges)
+    assert labels[link.cell_left] == labels[link.cell_right]

@@ -522,3 +522,36 @@ def test_t5_u5_duplex_stepped_slabs_stairwell_void_and_rotated_courtyard(tmp_pat
     summary = json.loads(Path(artifact.qa_json_path).read_text(encoding="utf-8"))
     assert summary["peak_python_alloc_mb"] == 88.5
     assert summary["peak_process_rss_mb"] == 210.0
+
+
+def test_offset_wall_and_door_share_material_center(tmp_path):
+    from dataclasses import replace
+
+    ifc = pytest.importorskip("ifcopenshell")
+    from laserscanverter.export.ifc4_archicad import _wall_footprint_coords
+
+    w = replace(
+        _make_wall(0, (0.0, 0.0), (3.0, 0.0), is_external=False),
+        left_face_offset_m=0.16,
+        right_face_offset_m=-0.04,
+    )
+    assert _wall_footprint_coords(w)[:, 1] == pytest.approx([-0.04, -0.04, 0.16, 0.16])
+    door = OpeningElement(0, 0, "door", 1.0, 2.0, 0.0, 2.1, 0.9, "density_drop", ())
+    graph = WallTopologyGraph(
+        "1.0", 0, "L1", (0.0, 0.0, 0.0), (w,), (), (door,), (), (), 0, 0.0, 1, 0.0, 0.004, ()
+    )
+    path = export_ifc4_archicad((graph,), _make_manifest(), tmp_path / "offset.ifc")
+    model = ifc.open(str(path))
+    wall = model.by_type("IfcWall")[0]
+    body = next(
+        r for r in wall.Representation.Representations if r.RepresentationIdentifier == "Body"
+    )
+    solid = body.Items[0]
+    y0 = solid.Position.Location.Coordinates[1]
+    ys = [y0 + p[1] for p in solid.SweptArea.OuterCurve.Points.CoordList]
+    assert (min(ys), max(ys)) == pytest.approx((-0.04, 0.16))
+    assert model.by_type("IfcMaterialLayerSetUsage")[0].OffsetFromReferenceLine == pytest.approx(
+        -0.04
+    )
+    opening = model.by_type("IfcOpeningElement")[0]
+    assert opening.ObjectPlacement.RelativePlacement.Location.Coordinates[1] == pytest.approx(0.06)
