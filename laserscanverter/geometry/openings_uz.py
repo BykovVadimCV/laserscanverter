@@ -386,7 +386,11 @@ class StreamingOpeningProfiler:
                 np.add.at(
                     self._wall_depth_sum[w_idx],
                     (iu[in_wall], iz[in_wall]),
-                    d_sel[in_wall].astype(np.float32),
+                    # Interior partitions are seen from both rooms. Signed returns
+                    # from their opposite faces cancel and mimic a recessed panel.
+                    # Use distance from the axis there; retain the signed facade
+                    # profile for one-sided glazing and exterior reveal logic.
+                    (d_sel if cw.wall.is_external else abs_sel)[in_wall].astype(np.float32),
                 )
             if cw.interior_sign > 0.0:
                 in_fg = d_sel > cw.wall_half_m
@@ -467,7 +471,17 @@ class _CandidateTrace:
     foreground: np.ndarray
 
     def record(
-        self, span: slice, rejection: str | None = None, *, opening: OpeningElement | None = None
+        self,
+        span: slice,
+        rejection: str | None = None,
+        *,
+        opening: OpeningElement | None = None,
+        local_floor: float | None = None,
+        local_ceil: float | None = None,
+        pre_recovery_sill: float | None = None,
+        base_face_frac: float | None = None,
+        inward_support_m: float | None = None,
+        recovery_blockers: tuple[str, ...] = (),
     ) -> None:
         if self.logs is None:
             return
@@ -480,6 +494,15 @@ class _CandidateTrace:
                 if opening
                 else min(span.stop * self.px, self.host.length_m),
                 triggers=tuple(name for name, mask in self.triggers.items() if mask[span].any()),
+                mean_p_door=float(np.mean(self.door[span])),
+                mean_p_window=float(np.mean(self.window[span])),
+                mean_p_full=float(np.mean(self.full[span])),
+                local_floor_m=local_floor,
+                local_ceil_m=local_ceil,
+                pre_recovery_sill_m=pre_recovery_sill,
+                base_face_frac=base_face_frac,
+                inward_support_m=inward_support_m,
+                door_recovery_blockers=recovery_blockers,
                 max_p_door=float(np.max(self.door[span])),
                 max_p_window=float(np.max(self.window[span])),
                 max_p_full=float(np.max(self.full[span])),
@@ -956,30 +979,40 @@ def extract_wall_openings(
             # A low occlusion can truncate the bottom of an otherwise door-sized panel.
             # Require sustained door evidence and reject a solid sill below the panel.
             recovered = False
-            if (
-                not touches_floor
-                and not touches_ceil
-                and not cw.wall.is_external
-                and source == "jamb_recess"
-                and z_sill - local_floor <= cfg.recessed_door_max_sill_m
-                and cw.wall.z_bottom_m <= local_floor + cfg.floor_snap_tol_m
-                and z_head - z_sill >= cfg.phys_door_min_height_m
-                and z_head - local_floor >= 1.90
-                and u_end - u_start >= cfg.phys_door_min_width_m
-                and mean_pd >= cfg.recessed_door_min_mean_prob
-                and max(mean_pw, mean_pf) < cfg.sem_solid_max
-                and np.mean(foreground[c_slice]) < cfg.phys_door_max_fg_occ_frac
-                and solid_med >= cfg.phys_door_min_solid_pts_6cm
-            ):
+            pre_recovery_sill = z_sill
+            base_face_frac: float | None = None
+            inward_support_m: float | None = None
+            recovery_blockers: tuple[str, ...] = ()
+            if not touches_floor and not cw.wall.is_external:
                 base = (z_centers >= local_floor + 0.04) & (z_centers < z_sill - px)
                 panel = (z_centers >= z_sill) & (z_centers < z_head)
                 inward = abs(d_face) - np.abs(d_mean_6cm[c_slice]) >= cfg.jamb_recess_min_m
                 support = (inward & dense[c_slice] & ~fg_dilated[c_slice] & panel).sum(axis=1) * px
-                if (
-                    base.any()
-                    and np.mean(face[c_slice][:, base]) < 0.25
-                    and np.median(support) >= 0.80 * cfg.phys_door_min_height_m
-                ):
+                base_face_frac = float(np.mean(face[c_slice][:, base])) if base.any() else None
+                inward_support_m = float(np.median(support))
+                # Record individual failures, rather than guessing from a semantic peak.
+                checks = {
+                    "TOUCHES_CEILING": not touches_ceil,
+                    "NOT_RECESS": source == "jamb_recess",
+                    "SILL_TOO_HIGH": z_sill - local_floor <= cfg.recessed_door_max_sill_m,
+                    "HOST_ABOVE_FLOOR": cw.wall.z_bottom_m <= local_floor + cfg.floor_snap_tol_m,
+                    "PANEL_TOO_SHORT": z_head - z_sill >= cfg.phys_door_min_height_m,
+                    "HEAD_TOO_LOW": z_head - local_floor >= 1.90,
+                    "PANEL_TOO_NARROW": u_end - u_start >= cfg.phys_door_min_width_m,
+                    "LOW_DOOR_MEAN": mean_pd >= cfg.recessed_door_min_mean_prob,
+                    "COMPETING_SEMANTICS": max(mean_pw, mean_pf) < cfg.sem_solid_max,
+                    "FOREGROUND_OCCLUSION": (
+                        np.mean(foreground[c_slice]) < cfg.phys_door_max_fg_occ_frac
+                    ),
+                    "LOW_REFERENCE_DENSITY": solid_med >= cfg.phys_door_min_solid_pts_6cm,
+                    "NO_BASE_COLUMNS": base_face_frac is not None,
+                    "SOLID_SILL": base_face_frac is not None and base_face_frac < 0.25,
+                    "INSUFFICIENT_INWARD_SUPPORT": (
+                        inward_support_m >= 0.80 * cfg.phys_door_min_height_m
+                    ),
+                }
+                recovery_blockers = tuple(name for name, passed in checks.items() if not passed)
+                if not recovery_blockers:
                     z_sill = max(cw.wall.z_bottom_m, local_floor)
                     touches_floor = True
                     recovered = True
@@ -1020,10 +1053,25 @@ def extract_wall_openings(
                 source=source,
                 panorama_image_ids=pano_ids,
                 needs_review=recovered
+                or (
+                    kind == "window"
+                    and not cw.wall.is_external
+                    and mean_pd >= cfg.sem_open_min
+                    and mean_pd > max(mean_pw, mean_pf)
+                )
                 or not has_sem_or_prior
                 or source in ("pano_prior_only", "semantic_heights_fallback"),
             )
-            trace.record(c_slice, opening=elem)
+            trace.record(
+                c_slice,
+                opening=elem,
+                local_floor=local_floor,
+                local_ceil=local_ceil,
+                pre_recovery_sill=pre_recovery_sill,
+                base_face_frac=base_face_frac,
+                inward_support_m=inward_support_m,
+                recovery_blockers=recovery_blockers,
+            )
             wall_emitted.append(elem)
 
         openings.extend(wall_emitted)

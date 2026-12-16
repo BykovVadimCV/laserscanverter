@@ -1726,12 +1726,59 @@ def consolidate_wall_centerlines(
     consensus_t = _thickness_consensus(reveal_thicknesses)
     if consensus_t is not None and not 0.20 <= consensus_t <= cfg.reveal_max_thickness_m:
         consensus_t = None
+
+    def _local_reveal(face: WallFaceCandidate) -> float | None:
+        """Transfer measured reveal depth along the same observed facade plane only."""
+        if face.fit_rmse_m > 0.015 or face.tile_support_frac < 0.50:
+            return None
+        p = np.asarray(face.p1_xy)
+        direction = np.subtract(face.p2_xy, p)
+        length = float(np.linalg.norm(direction))
+        if length < 0.30:
+            return None
+        u = direction / length
+        n = np.asarray(face.normal_xy)
+        n = n / max(float(np.linalg.norm(n)), 1e-12)
+        values = []
+        for other, interior, measurement in unpaired_records:
+            if (
+                other.face_id == face.face_id
+                or interior
+                or measurement is None
+                or measurement[0] < 0.20
+                or other.fit_rmse_m > 0.015
+                or other.tile_support_frac < 0.50
+            ):
+                continue
+            other_n = np.asarray(other.normal_xy)
+            other_n = other_n / max(float(np.linalg.norm(other_n)), 1e-12)
+            if float(n @ other_n) < math.cos(math.radians(cfg.snap_max_angle_deg)):
+                continue
+            q = np.asarray((other.p1_xy, other.p2_xy)) - p
+            if np.max(np.abs(q @ n)) > cfg.snap_max_p95_m:
+                continue
+            lo, hi = sorted(q @ u)
+            gap = max(0.0, lo - length, -hi)
+            if gap > 0.35:
+                continue
+            overlap_z = min(face.z_max_m, other.z_max_m) - max(face.z_min_m, other.z_min_m)
+            if overlap_z < 1.0:
+                continue
+            values.append(measurement[0])
+        if not values or np.ptp(values) > 0.03:
+            return None
+        return float(np.median(values))
+
     for face, is_unpaired_interior, est in unpaired_records:
+        local_t = _local_reveal(face) if not is_unpaired_interior and est is None else None
         if is_unpaired_interior:
             thickness = default_interior_thickness_m
             t_src: ThicknessSource = "prior_default"
         elif est is not None:
             thickness, t_src = est
+        elif local_t is not None:
+            thickness = local_t
+            t_src = "neighbor_propagated"
         elif consensus_t is not None:
             thickness = consensus_t
             t_src = "perimeter_consensus"
@@ -1772,8 +1819,9 @@ def consolidate_wall_centerlines(
 
     # 3. Iteratively deduplicate parallel overlaps (Pass 3a) and merge collinear gaps (Pass 3b).
     src_priority = {
-        "twin_face_measured": 3,
-        "reveal_estimated": 2,
+        "twin_face_measured": 4,
+        "reveal_estimated": 3,
+        "neighbor_propagated": 2,
         "perimeter_consensus": 1,
         "prior_default": 0,
     }
@@ -1987,6 +2035,15 @@ def consolidate_wall_centerlines(
                     and cur["thickness_source"] == other["thickness_source"] == "twin_face_measured"
                 ):
                     continue
+                # Do not flatten a genuine thickness/axis transition into a single prior.
+                # Let arrangement extension resolve the join between its two observed rails.
+                direct = {"twin_face_measured", "reveal_estimated"}
+                if (
+                    (cur["thickness_source"] in direct) != (other["thickness_source"] in direct)
+                    and abs(t_a - t_b) > 0.03
+                    and end_perp > 0.025
+                ):
+                    continue
                 if sep > collinear_perp_limit or end_perp > collinear_perp_limit:
                     continue
 
@@ -2015,6 +2072,16 @@ def consolidate_wall_centerlines(
                 if not can_bridge:
                     continue
 
+                if (
+                    cur["thickness_source"] == "prior_default"
+                    and other["thickness_source"] in direct
+                    and abs(t_a - t_b) <= 0.03
+                    and end_perp <= 0.025
+                ):
+                    # Keep the long observed axis; the adjacent measured width is
+                    # an inference over this combined span, not a direct measurement.
+                    cur["thickness_m"] = t_b
+                    cur["thickness_source"] = "neighbor_propagated"
                 _merge_cl_into(
                     cur,
                     other,

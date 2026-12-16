@@ -1732,6 +1732,7 @@ def solve_cellplan_milp(
     config: CellPlanConfig | None = None,
     panorama_priors: Sequence[PanoramaOpeningPrior] = (),
     edge_diagnostics: list[tuple[tuple[float, float], tuple[float, float], float]] | None = None,
+    selection_diagnostics: dict[str, object] | None = None,
 ) -> WallTopologyGraph:
     """Build 2D vector arrangement, solve HiGHS MILP, and emit watertight WallTopologyGraph."""
     cfg = config if config is not None else CellPlanConfig()
@@ -2088,6 +2089,50 @@ def solve_cellplan_milp(
         arrangement, active_cells, active_edges, edge_hysac_cov, envelope, cfg
     )
 
+    if selection_diagnostics is not None:
+        # A compact replay record separates solver choices from cleanup choices. No raw
+        # points or dense network probability maps are stored in this debug artifact.
+        selection_diagnostics.update(
+            {
+                "schema_version": "1.0",
+                "level_id": envelope.level_id,
+                "cells": [
+                    {
+                        "cell_id": c.cell_id,
+                        "centroid_xy": list(c.centroid_xy),
+                        "area_m2": c.area_m2,
+                        "room_prob": float(cell_room_probs[c.cell_id]),
+                        "cost": float(cost_vec[c.cell_id]),
+                        "selected_by_solver": bool(sol[c.cell_id] > 0.5),
+                        "selected_after_cleanup": bool(active_cells[c.cell_id]),
+                    }
+                    for c in arrangement.cells
+                ],
+                "edges": [
+                    {
+                        "edge_id": e.edge_id,
+                        "p1_xy": e.p0_xy,
+                        "p2_xy": e.p1_xy,
+                        "cell_left": e.cell_left,
+                        "cell_right": e.cell_right,
+                        "cost": float(cost_vec[n_cells + e.edge_id]),
+                        "hysac_coverage": float(edge_hysac_cov[e.edge_id]),
+                        "source_segment_ids": sorted(e.source_segment_ids),
+                        "source_face_ids": sorted(
+                            {
+                                fid
+                                for sid in e.source_segment_ids
+                                for fid in seg_meta[sid]["source_face_ids"]
+                            }
+                        ),
+                        "selected_by_solver": bool(sol[n_cells + e.edge_id] > 0.5),
+                        "selected_after_cleanup": bool(active_edges[e.edge_id]),
+                    }
+                    for e in arrangement.edges
+                ],
+            }
+        )
+
     # 5. Build initial WallSegments (collapsing active K-chord arcs to single curved WallSegments).
     raw_walls: list[WallSegment] = []
     emitted_arcs: dict[int, int] = {}
@@ -2378,9 +2423,16 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                     if i == j:
                         continue
                     wi, wj = current[i], current[j]
-                    if (
-                        wi.is_external != wj.is_external
-                        or wi.thickness_source != wj.thickness_source
+                    if wi.is_external != wj.is_external:
+                        continue
+                    same_source = wi.thickness_source == wj.thickness_source
+                    if not same_source and not (
+                        len(incident) == 2
+                        and "neighbor_propagated" in (wi.thickness_source, wj.thickness_source)
+                        and "prior_default" not in (wi.thickness_source, wj.thickness_source)
+                        and bool(wi.source_face_ids)
+                        and wi.source_face_ids == wj.source_face_ids
+                        and abs(wi.thickness_m - wj.thickness_m) <= 0.005
                     ):
                         continue
                     if abs(wi.thickness_m - wj.thickness_m) > config.merge_max_thickness_diff_m:
@@ -2435,6 +2487,12 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                         and abs(wi.thickness_m - wj.thickness_m) < 1e-6
                         and math.dist(p_shared, wj.p1_xy if end_j == 0 else wj.p2_xy) < 1e-6
                     )
+                    if not same_source and (
+                        min(l1, l2) >= 0.35
+                        or defl > 0.002
+                        or math.dist(p_shared, wj.p1_xy if end_j == 0 else wj.p2_xy) > 1e-6
+                    ):
+                        continue
                     if not should_snap_faces(
                         ang_deg,
                         defl,
@@ -2452,7 +2510,9 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
                         p1_xy=(float(pi_far[0]), float(pi_far[1])),
                         p2_xy=(float(pj_far[0]), float(pj_far[1])),
                         thickness_m=avg_t,
-                        thickness_source=wi.thickness_source,
+                        thickness_source=wi.thickness_source
+                        if same_source
+                        else "neighbor_propagated",
                         z_bottom_m=min(wi.z_bottom_m, wj.z_bottom_m),
                         z_top_m=max(wi.z_top_m, wj.z_top_m),
                         is_external=wi.is_external,

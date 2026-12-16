@@ -365,6 +365,9 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 edge_diag: list[tuple[tuple[float, float], tuple[float, float], float]] | None = (
                     [] if config.debug_dir is not None else None
                 )
+                selection_diag: dict[str, object] | None = (
+                    {} if config.debug_dir is not None else None
+                )
                 graph = solve_cellplan_milp(
                     faces,
                     arcs,
@@ -373,7 +376,12 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     voxel_field=voxel_field,
                     config=CellPlanConfig(tau_edge=config.tau_edge),
                     edge_diagnostics=edge_diag,
+                    selection_diagnostics=selection_diag,
                 )
+                if config.debug_dir is not None and selection_diag is not None:
+                    (config.debug_dir / f"level_{env.level_id}_cellplan_selection.json").write_text(
+                        json.dumps(selection_diag, indent=2, allow_nan=False), encoding="utf-8"
+                    )
                 if config.debug_dir is not None and edge_diag is not None:
                     render_diagnostic_overlay(
                         density_maps[lvl_idx],

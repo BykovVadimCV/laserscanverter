@@ -774,6 +774,15 @@ class OpeningCandidateLog:
     z_head_m: float | None
     confidence: float | None
     needs_review: bool | None
+    mean_p_door: float | None = None
+    mean_p_window: float | None = None
+    mean_p_full: float | None = None
+    local_floor_m: float | None = None
+    local_ceil_m: float | None = None
+    pre_recovery_sill_m: float | None = None
+    base_face_frac: float | None = None
+    inward_support_m: float | None = None
+    door_recovery_blockers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

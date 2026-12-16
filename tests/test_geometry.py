@@ -1302,9 +1302,25 @@ def test_t4_u11_edge_costs_outer_clamp_and_unified_soft_anchor() -> None:
     )
 
     diag: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    selection: dict[str, object] = {}
     graph = solve_cellplan_milp(
-        faces, (), sem_bev, env_unified, config=CellPlanConfig(), edge_diagnostics=diag
+        faces,
+        (),
+        sem_bev,
+        env_unified,
+        config=CellPlanConfig(),
+        edge_diagnostics=diag,
+        selection_diagnostics=selection,
     )
+    # The compact diagnostic is JSON-serializable and distinguishes inactive
+    # semantic/geometry proposals from wall edges selected by the optimizer.
+    import json
+
+    decoded = json.loads(json.dumps(selection, allow_nan=False))
+    assert len(decoded["edges"]) == len(diag)
+    assert any(edge["selected_by_solver"] for edge in decoded["edges"])
+    assert any(not edge["selected_after_cleanup"] for edge in decoded["edges"])
+    assert all("source_face_ids" in edge for edge in decoded["edges"])
     assert graph.milp_status == 0
     assert len(graph.rooms) == 2
     assert 17.5 <= sum(r.area_m2 for r in graph.rooms) <= 19.0
@@ -2419,7 +2435,7 @@ def test_t4_r3_real_scan_kzn_eclair() -> None:
     assert len(graph.walls) >= 4
 
 
-def _stage2_profile(case, *, external=False, probability=0.08):
+def _stage2_profile(case, *, external=False, probability=0.08, two_sided=False):
     from test_export import _make_wall
 
     wall = _make_wall(7, (0.0, 0.0), (4.0, 0.0), is_external=external, thickness_m=0.14)
@@ -2461,6 +2477,10 @@ def _stage2_profile(case, *, external=False, probability=0.08):
             keep &= ~panel
     profiler = StreamingOpeningProfiler((wall,), env)
     points = np.column_stack([u, depth, z])[keep]
+    if two_sided or case == "opposite_face":
+        other = points.copy() if two_sided else np.column_stack([u, depth, z])[panel]
+        other[:, 1] *= -1
+        points = np.vstack((points, other))
     for i, part in enumerate(np.array_split(points, 3)):
         profiler.accumulate_chunk(PointChunk(0, i, part))
     return profiler, _wrap_semantic_bev(prob, (-1.0, -1.0))
@@ -2973,3 +2993,144 @@ def test_cluttered_door_stays_unexported_and_flagged():
     logs = []
     assert not extract_wall_openings(profiler, bev, candidate_log=logs)
     assert any(c.rejection_code == "REJECT_FG_OCCLUDED" and c.needs_review for c in logs)
+
+
+def test_two_sided_returns_do_not_cancel_recess_depth():
+    profiler, bev = _stage2_profile("low_clutter", probability=0.94, two_sided=True)
+    logs = []
+    (door,) = extract_wall_openings(profiler, bev, candidate_log=logs)
+    assert door.kind == "door" and door.needs_review
+    assert logs[0].door_recovery_blockers == ()
+    assert logs[0].pre_recovery_sill_m >= 0.12
+    assert logs[0].inward_support_m >= 1.32
+    # Both sides of a solid partition are observed over a door-shaped patch.
+    # A signed average incorrectly places that patch on the centreline.
+    profiler, bev = _stage2_profile("opposite_face", probability=0.94)
+    assert not extract_wall_openings(profiler, bev)
+
+
+def test_door_like_window_records_guard_failure_and_review():
+    profiler, bev = _stage2_profile("solid_sill", probability=0.94)
+    logs = []
+    (window,) = extract_wall_openings(profiler, bev, candidate_log=logs)
+    assert window.kind == "window" and window.needs_review
+    assert "SOLID_SILL" in logs[0].door_recovery_blockers
+    assert logs[0].mean_p_door > 0.75 and logs[0].base_face_frac >= 0.25
+    assert logs[0].local_floor_m == pytest.approx(0.0)
+
+
+def test_measured_rail_survives_disagreeing_default_rail():
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 9.0, 4.0, default_class=0)
+    faces = (
+        WallFaceCandidate(
+            0,
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            1,
+            (4.6, 0.11),
+            (6.6, 0.11),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            200,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            2,
+        ),
+        WallFaceCandidate(
+            2,
+            (4.6, 0.37),
+            (6.6, 0.37),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            200,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            1,
+        ),
+    )
+    result = consolidate_wall_centerlines(faces, None, _wrap_semantic_bev(prob, (-1.0, -1.0)))
+    assert len(result) == 2
+    measured = next(w for w in result if w.thickness_source == "twin_face_measured")
+    assert measured.source_face_ids == (1, 2)
+    assert measured.thickness_m == pytest.approx(0.26)
+    assert measured.p1_xy[1] == pytest.approx(0.24)
+
+
+def test_local_reveal_inference_stays_on_same_facade(monkeypatch):
+    from laserscanverter.geometry import hysac_fit
+
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 14.0, 5.0, default_class=0)
+    faces = tuple(
+        WallFaceCandidate(
+            i,
+            (x0, y),
+            (x1, y),
+            (0.0, -1.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            None,
+        )
+        for i, (x0, x1, y) in enumerate(
+            ((0.0, 1.0, 0.0), (1.2, 4.5, 0.0), (10.0, 12.0, 0.0), (0.0, 4.0, 2.0))
+        )
+    )
+    monkeypatch.setattr(
+        hysac_fit,
+        "estimate_exterior_reveal_thickness",
+        lambda face, *args, **kwargs: (0.29, "reveal_estimated") if face.face_id == 0 else None,
+    )
+    voxel_field = _make_voxel_field(np.zeros((1, 3)), np.array([[0.0, 1.0, 0.0]]))
+    result = consolidate_wall_centerlines(
+        faces, voxel_field, _wrap_semantic_bev(prob, (-1.0, -1.0))
+    )
+    by_face = {fid: w for w in result for fid in w.source_face_ids}
+    assert by_face[1].thickness_m == pytest.approx(0.29)
+    assert by_face[1].thickness_source == "neighbor_propagated"
+    for idx in (2, 3):
+        assert by_face[idx].thickness_source == "prior_default"
+        assert by_face[idx].thickness_m == pytest.approx(0.35)
+
+
+def test_short_inferred_continuation_merges_without_overstating_measurement():
+    from dataclasses import replace
+
+    from test_export import _make_wall
+
+    from laserscanverter.geometry.cellplan_milp import _merge_collinear_walls
+
+    wall = _make_wall(0, (0.0, 0.0), (2.0, 0.0))
+    tail = replace(
+        _make_wall(1, (2.0, 0.0), (2.2, 0.0), thickness_source="neighbor_propagated"),
+        source_face_ids=wall.source_face_ids,
+    )
+    (merged,) = _merge_collinear_walls([wall, tail], CellPlanConfig())
+    assert merged.p2_xy == tail.p2_xy and merged.needs_review
+    for other in (
+        replace(tail, source_face_ids=(7,)),
+        replace(tail, p2_xy=(2.5, 0.0)),
+        replace(tail, p2_xy=(2.2, 0.015)),
+        replace(tail, thickness_m=0.23),
+    ):
+        assert len(_merge_collinear_walls([wall, other], CellPlanConfig())) == 2
