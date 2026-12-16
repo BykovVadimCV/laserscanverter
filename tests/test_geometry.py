@@ -2753,6 +2753,8 @@ def test_stage4_keep_connected_and_supported_short_walls():
     weak = replace(branch, tile_support_frac=0.1)
     assert len(_prune_dangling_spurs([*rails, weak], cfg)) == 3
     assert _prune_dangling_spurs([rails[0], weak], cfg) == [rails[0]]
+    divider = replace(weak, raw_wall_ids=(24,))
+    assert _prune_dangling_spurs([rails[0], divider], cfg, {24}) == [rails[0], divider]
     assert len(_prune_dangling_spurs([rails[0], branch], cfg)) == 2
     assert [j.kind for j in _classify_wall_junctions([*rails, branch])] == ["T", "T"]
     cross = _make_wall(3, (0.0, -1.0), (0.0, 1.0))
@@ -2881,3 +2883,26 @@ def test_stage4_consensus_excludes_ambiguous_faces_and_thin_facades():
     exterior = [replace(w, thickness_m=0.30) for w in (a, b)]
     shared = replace(exterior[0], wall_id=3, is_external=False)
     assert _propagate_wall_thickness([*exterior, shared, facade], cfg)[-1] == facade
+
+
+def test_room_reassembly_preserves_touching_hole_and_all_walls():
+    from shapely.geometry import Polygon
+
+    from laserscanverter.geometry.cellplan_milp import _room_rings
+
+    # The top wall and a triangular recess meet at a single junction.
+    ring = np.array(
+        [(0, 0), (6, 0), (6, 4), (3, 4), (4, 3), (2, 3), (3, 4), (0, 4), (0, 0)], dtype=float
+    )
+    edges = [ring[i : i + 2] for i in range(len(ring) - 1)]
+    for lines in [edges, edges[::2] + edges[1::2], [edge[::-1] for edge in reversed(edges)]]:
+        exterior, holes = _room_rings(lines, 23.0)
+        room = Polygon(exterior, holes)
+        assert room.is_valid and room.area == 23.0
+        assert room.exterior.is_ccw and len(holes) == 1 and not room.interiors[0].is_ccw
+    with pytest.raises(ValueError, match="cells cover"):
+        _room_rings(edges, 24.0)
+    with pytest.raises(ValueError, match="unaccounted"):
+        _room_rings([*edges, np.array([(0, 0), (1, 1)])], 23.0)
+    with pytest.raises(ValueError, match="one valid polygon"):
+        _room_rings([*edges, *(edge + 10 for edge in edges)], 46.0)

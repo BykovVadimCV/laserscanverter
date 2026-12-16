@@ -64,7 +64,7 @@ class CellPlanConfig:
     step_jog_max_gap_m: float = 0.80
     step_jog_dedup_tol_m: float = 0.15
     hull_clip_pad_m: float = 0.60
-    snap_tol_m: float = 0.025
+    snap_tol_m: float = 0.010
     sliver_area_m2: float = 0.04
     min_camera_cell_area_m2: float = 0.25
     tau_edge: float = 0.38
@@ -665,7 +665,7 @@ def build_exact_2d_arrangement(
     segments_xy: Sequence[tuple[tuple[float, float], tuple[float, float]]],
     *,
     extend_m: float = 2.5,
-    snap_tol_m: float = 0.025,
+    snap_tol_m: float = 0.010,
     sliver_area_m2: float = 0.04,
     arc_groups: Sequence[int | None] | None = None,
 ) -> PlanarArrangement:
@@ -1551,6 +1551,33 @@ def _map_edges_to_split_walls(
     return mapped
 
 
+def _room_rings(
+    segments: Sequence[np.ndarray],
+    expected_area: float,
+) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
+    """Reassemble noded linework, including holes touching the shell at a vertex."""
+    from shapely import build_area, node
+    from shapely.geometry import MultiLineString, Polygon
+    from shapely.geometry.polygon import orient
+
+    lines = node(MultiLineString(segments))
+    polygon = build_area(lines)
+    if polygon.is_empty or not isinstance(polygon, Polygon) or not polygon.is_valid:
+        raise ValueError(
+            f"expected one valid polygon, got {polygon.geom_type}, area {polygon.area:.6f}"
+        )
+    if not math.isclose(polygon.area, expected_area, abs_tol=1e-6):
+        raise ValueError(
+            f"boundary covers {polygon.area:.6f} m², cells cover {expected_area:.6f} m²"
+        )
+    if not polygon.boundary.equals(lines):
+        raise ValueError("unaccounted boundary segments")
+    polygon = orient(polygon, sign=1.0)
+    return np.asarray(polygon.exterior.coords)[:-1].copy(), tuple(
+        np.asarray(h.coords)[:-1].copy() for h in polygon.interiors
+    )
+
+
 def _trace_room_polygons(
     arrangement: PlanarArrangement,
     active_cells: np.ndarray,
@@ -1594,8 +1621,7 @@ def _trace_room_polygons(
                     stack.append(nb)
 
         comp_set = set(comp)
-        # Directed boundary half-edges of this room component (interior on left).
-        boundary_next: dict[int, list[int]] = defaultdict(list)
+        segments: list[np.ndarray] = []
         bound_wall_ids: set[int] = set()
         complete = True
         for edge in arrangement.edges:
@@ -1610,52 +1636,19 @@ def _trace_room_polygons(
                 complete = False
                 break
             bound_wall_ids.update(mapped if isinstance(mapped, tuple) else (mapped,))
-            a, b = (edge.v0, edge.v1) if in_l else (edge.v1, edge.v0)
-            boundary_next[a].append(b)
+            segments.append(arrangement.vertices_xy[[edge.v0, edge.v1]])
         if not complete:
             continue
 
-        # Trace all boundary loops (positive area = CCW exterior, negative = CW interior hole).
-        used_he: set[tuple[int, int]] = set()
-        loops: list[tuple[float, np.ndarray]] = []
-        for start_v, targets in boundary_next.items():
-            for nxt_v in targets:
-                if (start_v, nxt_v) in used_he:
-                    continue
-                loop_vs = [start_v]
-                used_he.add((start_v, nxt_v))
-                cur = nxt_v
-                while cur != start_v and len(loop_vs) <= len(arrangement.edges) * 2 + 4:
-                    loop_vs.append(cur)
-                    cands = [t for t in boundary_next.get(cur, ()) if (cur, t) not in used_he]
-                    if not cands:
-                        break
-                    nxt = cands[0]
-                    used_he.add((cur, nxt))
-                    cur = nxt
-                if cur == start_v and len(loop_vs) >= 3:
-                    poly = arrangement.vertices_xy[loop_vs]
-                    loops.append((_polygon_signed_area(poly), poly.copy()))
-
-        from shapely.geometry import Polygon
-
-        positive = [p for a, p in loops if a > 0]
-        holes = tuple(p for a, p in loops if a < 0)
         total_area = float(sum(arrangement.cells[c].area_m2 for c in comp))
-        polygon = Polygon(positive[0], holes) if len(positive) == 1 else None
-        if (
-            polygon is None
-            or not polygon.is_valid
-            or total_area < 0.50
-            or any(len(v) != 1 for v in boundary_next.values())
-            or sum(len(p) for _, p in loops) != len(boundary_next)
-            or len(loops) != 1 + len(holes)
-            or not math.isclose(polygon.area, total_area, abs_tol=1e-6)
-        ):
-            if diagnostics is not None:
-                diagnostics.append(f"Room component {cid} rejected by boundary validation")
+        if total_area < 0.25:
             continue
-        ext_poly = positive[0]
+        try:
+            ext_poly, holes = _room_rings(segments, total_area)
+        except ValueError as exc:
+            if diagnostics is not None:
+                diagnostics.append(f"Room component {cid} ({total_area:.3f} m²) rejected: {exc}")
+            continue
 
         diffs = np.roll(ext_poly, -1, axis=0) - ext_poly
         perim = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
@@ -2212,7 +2205,17 @@ def solve_cellplan_milp(
     # 6. Post-MILP cleanup: collinear merging -> spur pruning -> height-step splitting.
     originals = [replace(w, raw_wall_ids=(w.wall_id,)) for w in raw_walls]
     walls_merged = _merge_collinear_walls(_propagate_wall_thickness(originals, cfg), cfg)
-    walls_pruned = _merge_collinear_walls(_prune_dangling_spurs(walls_merged, cfg), cfg)
+    # Keep partitions between selected cells even when the merged axes miss a T contact.
+    partitions = {
+        raw_by_edge[e.edge_id]
+        for e in arrangement.edges
+        if e.edge_id in raw_by_edge
+        and e.cell_left != e.cell_right
+        and min(e.cell_left, e.cell_right) >= 0
+        and active_cells[e.cell_left]
+        and active_cells[e.cell_right]
+    }
+    walls_pruned = _merge_collinear_walls(_prune_dangling_spurs(walls_merged, cfg, partitions), cfg)
 
     split_walls: list[WallSegment] = []
     for w in walls_pruned:
@@ -2240,6 +2243,8 @@ def solve_cellplan_milp(
         mapped_wall_ids_by_edge,
         room_warnings,
     )
+    if room_warnings:
+        raise ValueError("Incomplete room reconstruction: " + " | ".join(room_warnings))
     measured = [w.fit_rmse_m for w in split_walls if w.fit_rmse_m is not None]
     med_rmse = float(np.median(measured)) if measured else None
     return WallTopologyGraph(
@@ -2257,7 +2262,7 @@ def solve_cellplan_milp(
         milp_cell_count=n_cells,
         milp_solve_s=solve_s,
         median_wall_rmse_m=med_rmse,
-        warnings=warnings + tuple(room_warnings),
+        warnings=warnings,
         wall_id_remap=tuple(tuple(sorted(ids)) for ids in remap),
     )
 
@@ -2442,7 +2447,9 @@ def _merge_collinear_walls(walls: list[WallSegment], config: CellPlanConfig) -> 
     return current
 
 
-def _prune_dangling_spurs(walls: list[WallSegment], config: CellPlanConfig) -> list[WallSegment]:
+def _prune_dangling_spurs(
+    walls: list[WallSegment], config: CellPlanConfig, partitions: set[int] | None = None
+) -> list[WallSegment]:
     """Iteratively prune free-endpoint spurs < min_spur_length_m unless supported or external."""
     current = list(walls)
     changed = True
@@ -2455,7 +2462,11 @@ def _prune_dangling_spurs(walls: list[WallSegment], config: CellPlanConfig) -> l
             length = math.hypot(w.p2_xy[0] - w.p1_xy[0], w.p2_xy[1] - w.p1_xy[1])
             if length >= config.min_spur_length_m:
                 continue
-            if w.is_external or w.tile_support_frac >= 0.70:
+            if (
+                w.is_external
+                or w.tile_support_frac >= 0.70
+                or (partitions and not partitions.isdisjoint(w.raw_wall_ids))
+            ):
                 continue
 
             def connected(point: tuple[float, float], idx: int = idx, tol: float = tol) -> bool:
