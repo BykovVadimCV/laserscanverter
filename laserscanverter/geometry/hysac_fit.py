@@ -691,6 +691,7 @@ def extract_hysac_wall_faces(
     *,
     config: HysacConfig | None = None,
     density_config: DensityGateConfig | None = None,
+    trace: dict[str, np.ndarray] | None = None,
 ) -> tuple[WallFaceCandidate, ...]:
     """Extract semantic-gated 3D twin wall faces via bimodal 1D HYSAC + Huber IRLS."""
     if semantic_bev.level_id != envelope.level_id:
@@ -701,6 +702,9 @@ def extract_hysac_wall_faces(
     cfg = config if config is not None else HysacConfig()
     d_cfg = density_config if density_config is not None else DensityGateConfig()
 
+    if trace is not None:
+        for stage in ("vertical", "semantic_gate", "after_rescue"):
+            trace[stage] = np.zeros(semantic_bev.sem.shape, dtype=np.uint32)
     if len(voxel_field.xyz) == 0:
         return ()
 
@@ -732,6 +736,9 @@ def extract_hysac_wall_faces(
     p_struct_pooled = ndimage.maximum_filter(p_struct_2d, size=3)
     p_struct = p_struct_pooled[i_bev, j_bev]
     sem_ok = p_struct >= cfg.semantic_prob_min
+    if trace is not None:
+        np.add.at(trace["vertical"], (i_bev, j_bev), 1)
+        np.add.at(trace["semantic_gate"], (i_bev[sem_ok], j_bev[sem_ok]), 1)
 
     # Rescue floor-to-ceiling structural vertical planar walls mislabeled as interior clutter/MEP.
     zf_v, zc_v, in_hf = query_level_heights(envelope, cand_xy)
@@ -782,6 +789,8 @@ def extract_hysac_wall_faces(
         )
         sem_ok = sem_ok | rescued_mask
 
+    if trace is not None:
+        np.add.at(trace["after_rescue"], (i_bev[sem_ok], j_bev[sem_ok]), 1)
     if int(sem_ok.sum()) < cfg.min_face_voxels:
         return ()
 

@@ -208,6 +208,8 @@ def _save_debug_topology(graph: WallTopologyGraph, out_path: Path) -> None:
         "rooms": [
             {
                 "room_id": room.room_id,
+                "exterior_xy": room.exterior_xy.tolist(),
+                "holes_xy": [ring.tolist() for ring in room.holes_xy],
                 "name": room.name,
                 "area_m2": room.area_m2,
                 "perimeter_m": room.perimeter_m,
@@ -354,6 +356,8 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 if config.debug_dir is not None:
                     np.savez_compressed(
                         config.debug_dir / f"level_{env.level_id}_bev.npz",
+                        origin_xy=bundle.origin_xy,
+                        pixel_m=bundle.pixel_m,
                         sem=bundle.sem,
                         entropy=bundle.entropy,
                         seen_mask=bundle.seen_mask,
@@ -364,7 +368,13 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             # Tier 4: HYSAC + MILP + Streaming Opening Extraction
             raw_graphs: list[WallTopologyGraph] = []
             for lvl_idx, (env, bundle) in enumerate(zip(envelopes, bev_bundles, strict=True)):
-                faces = extract_hysac_wall_faces(voxel_field, bundle, env)
+                trace: dict[str, np.ndarray] | None = {} if config.debug_dir else None
+                faces = extract_hysac_wall_faces(voxel_field, bundle, env, trace=trace)
+                if config.debug_dir is not None and trace is not None:
+                    np.savez_compressed(
+                        config.debug_dir / f"level_{env.level_id}_gates.npz", **trace
+                    )
+                    del trace
                 arcs = fit_curved_bay_arcs(voxel_field, bundle, env, faces)
                 edge_diag: list[tuple[tuple[float, float], tuple[float, float], float]] | None = (
                     [] if config.debug_dir is not None else None
@@ -372,6 +382,8 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 selection_diag: dict[str, object] | None = (
                     {} if config.debug_dir is not None else None
                 )
+                if selection_diag is not None:
+                    selection_diag["faces"] = [dataclasses.asdict(f) for f in faces]
                 graph = solve_cellplan_milp(
                     faces,
                     arcs,

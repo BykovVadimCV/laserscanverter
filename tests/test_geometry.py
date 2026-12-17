@@ -3289,3 +3289,16 @@ def test_floor_continuity_requires_opposite_sides_and_clear_headroom():
     assert _clear_spans(grid) == []
     grid[:, 6:] = 0
     assert _clear_spans(grid) == []
+
+
+def test_gate_trace_counts_only_in_frame_and_preserves_output():
+    env = _make_envelope(-1.0, -1.0, 6.0, 6.0)
+    prob, _ = _make_synthetic_bev((0.0, 0.0), 3.0, 3.0, default_class=0)
+    bev = _wrap_semantic_bev(prob, (0.0, 0.0))
+    xyz = np.array([(x, 1.0, 1.0) for x in (-0.5, 0.5, 1.0, 1.5, 4.0)])
+    field = _make_voxel_field(xyz, np.tile([0.0, 1.0, 0.0], (len(xyz), 1)))
+    trace = {}
+    result = extract_hysac_wall_faces(field, bev, env, trace=trace)
+    assert result == extract_hysac_wall_faces(field, bev, env)
+    assert trace["vertical"].sum() == 3
+    assert trace["semantic_gate"].sum() == trace["after_rescue"].sum() == 0

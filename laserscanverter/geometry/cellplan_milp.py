@@ -1939,6 +1939,13 @@ def solve_cellplan_milp(
     n_cells = len(arrangement.cells)
     n_edges = len(arrangement.edges)
 
+    if selection_diagnostics is not None:
+        selection_diagnostics["segments"] = [
+            {"p1_xy": a, "p2_xy": b, "source_face_ids": seg_meta[i]["source_face_ids"]}
+            for i, (a, b) in enumerate(segments_xy)
+        ]
+        selection_diagnostics["extended"] = ext_segments_xy
+        selection_diagnostics["arrangement_counts"] = [n_cells, n_edges]
     if n_cells == 0 or n_edges == 0:
         return WallTopologyGraph(
             schema_version="1.0",
@@ -2225,6 +2232,7 @@ def solve_cellplan_milp(
                     {
                         "cell_id": c.cell_id,
                         "centroid_xy": list(c.centroid_xy),
+                        "polygon_xy": c.polygon_xy.tolist(),
                         "area_m2": c.area_m2,
                         "room_prob": float(cell_room_probs[c.cell_id]),
                         "cost": float(cost_vec[c.cell_id]),
