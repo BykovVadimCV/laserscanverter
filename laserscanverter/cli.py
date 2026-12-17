@@ -30,7 +30,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_convert = sub.add_parser("convert", help="Run Tiers 1-5 E57-to-IFC4 conversion.")
     p_convert.add_argument("e57_path", type=Path)
-    p_convert.add_argument("--checkpoint", type=Path, required=True)
+    p_convert.add_argument("--checkpoint", type=Path)
+    p_convert.add_argument("--perception", choices=("neural", "geometry"), default="neural")
     p_convert.add_argument("--out-dir", type=Path, required=True)
     p_convert.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     p_convert.add_argument("--chunk-size", type=int, default=2_000_000)
@@ -81,12 +82,13 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     if not args.e57_path.is_file():
         print(f"error: E57 file not found: {args.e57_path}", file=sys.stderr)
         return 1
-    if not args.checkpoint.is_file():
+    if args.perception == "neural" and (not args.checkpoint or not args.checkpoint.is_file()):
         print(f"error: checkpoint not found: {args.checkpoint}", file=sys.stderr)
         return 1
     config = PipelineConfig(
         e57_path=args.e57_path,
         checkpoint_path=args.checkpoint,
+        perception=args.perception,
         out_dir=args.out_dir,
         chunk_size=args.chunk_size,
         verify_crc=args.verify_crc,

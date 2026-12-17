@@ -44,6 +44,7 @@ from laserscanverter.geometry.openings_uz import (
 )
 from laserscanverter.ingest.stream import E57Stream
 from laserscanverter.perception.bev_raster import rasterize_level_bev
+from laserscanverter.perception.geometric import geometric_bev, geometry_metadata
 from laserscanverter.perception.infer_bev import infer_bev
 from laserscanverter.perception.model_registry import load_bev_model
 from laserscanverter.preprocess.level_isolation import isolate_levels
@@ -241,7 +242,9 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
     """Execute Tiers 1-5 end-to-end with bounded streaming memory and per-stage profiling."""
     if not config.e57_path.is_file():
         raise FileNotFoundError(f"E57 input file not found: {config.e57_path}")
-    if not config.checkpoint_path.is_file():
+    if config.perception == "neural" and (
+        config.checkpoint_path is None or not config.checkpoint_path.is_file()
+    ):
         raise FileNotFoundError(f"Model checkpoint not found: {config.checkpoint_path}")
 
     t_start = time.perf_counter()
@@ -328,7 +331,11 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     )
 
             # Tier 3: BEV Rasterization & Neural Inference
-            model, model_meta = load_bev_model(config.checkpoint_path, device=config.device)
+            if config.perception == "geometry":
+                model, model_meta = None, geometry_metadata()
+            else:
+                assert config.checkpoint_path is not None
+                model, model_meta = load_bev_model(config.checkpoint_path, device=config.device)
             bev_bundles: list[SemanticBEVBundle] = []
             density_maps: list[np.ndarray] = []
             for env in envelopes:
@@ -340,28 +347,33 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     channels=model_meta.channel_names,
                     pixel_m=model_meta.pixel_m,
                 )
-                overlap_mask = _build_other_level_overlap_mask(raster, env, envelopes)
-                bundle = infer_bev(
-                    raster,
-                    model,
-                    model_meta,
-                    n_levels=len(envelopes),
-                    overlap_other_level_mask=overlap_mask,
-                    device=config.device,
-                )
+                if config.perception == "geometry":
+                    bundle = geometric_bev(raster)
+                else:
+                    overlap_mask = _build_other_level_overlap_mask(raster, env, envelopes)
+                    bundle = infer_bev(
+                        raster,
+                        model,
+                        model_meta,
+                        n_levels=len(envelopes),
+                        overlap_other_level_mask=overlap_mask,
+                        device=config.device,
+                    )
                 if config.debug_dir is not None:
                     density_maps.append(raster.tensor[5].copy())
-                del raster
                 bev_bundles.append(bundle)
                 if config.debug_dir is not None:
                     np.savez_compressed(
                         config.debug_dir / f"level_{env.level_id}_bev.npz",
+                        perception=config.perception,
                         origin_xy=bundle.origin_xy,
                         pixel_m=bundle.pixel_m,
                         sem=bundle.sem,
                         entropy=bundle.entropy,
                         seen_mask=bundle.seen_mask,
+                        raw_seen_mask=raster.seen_mask,
                     )
+                del raster
             del model
             _record_stage_peak(stage_peaks, "tier3_perception", started_here)
 

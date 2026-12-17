@@ -1009,7 +1009,7 @@ class PipelineConfig:
     """Validated runtime configuration passed into pipeline.run_pipeline()."""
 
     e57_path: Path
-    checkpoint_path: Path
+    checkpoint_path: Path | None
     out_dir: Path
     chunk_size: int = 2_000_000
     verify_crc: Literal["header_xml", "full", "none"] = "header_xml"
@@ -1018,8 +1018,13 @@ class PipelineConfig:
     render_qa_plots: bool = False
     debug_dir: Path | None = None
     tau_edge: float = 0.38
+    perception: Literal["neural", "geometry"] = "neural"
 
     def __post_init__(self) -> None:
+        if self.perception not in ("neural", "geometry"):
+            raise ValueError("Unknown perception mode")
+        if self.perception == "geometry" and self.enable_pano_sidecar:
+            raise ValueError("Geometry mode excludes panorama priors")
         if self.chunk_size < 10_000:
             raise ValueError(f"chunk_size must be >= 10_000, got {self.chunk_size}")
         if self.verify_crc not in ("header_xml", "full", "none"):
