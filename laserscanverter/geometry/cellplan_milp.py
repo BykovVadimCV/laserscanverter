@@ -1434,7 +1434,7 @@ def _cleanup_sliver_components(
                 for m in members
                 for cam in cam_xy
             )
-            if has_cam:
+            if has_cam and comp_areas[comp_id] >= config.min_camera_cell_area_m2:
                 continue
 
             shared_by_nb: dict[int, list[tuple[int, float]]] = defaultdict(list)
@@ -2818,10 +2818,15 @@ def resolve_cross_storey_wall_conflicts(
         else:
             return graph_lower
 
+    upper_z_candidates = [float(upper_floor_ref)]
+    upper_z_candidates.extend(float(w.z_bottom_m) for w in graph_upper.walls)
+    upper_z_candidates.extend(float(r.z_floor_m) for r in graph_upper.rooms)
+    upper_z_min = min(upper_z_candidates)
+
     updated_walls: list[WallSegment] = []
     changed = False
     for w_lo in graph_lower.walls:
-        if w_lo.arc_radius_m is not None or w_lo.z_top_m <= upper_floor_ref + z_overlap_tol_m:
+        if w_lo.arc_radius_m is not None or w_lo.z_top_m <= upper_z_min + z_overlap_tol_m:
             updated_walls.append(w_lo)
             continue
 

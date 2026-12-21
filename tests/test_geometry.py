@@ -2470,3 +2470,51 @@ def test_t4_u26_three_face_empty_arrangement_retains_supported_walls() -> None:
         assert "EMPTY_ARRANGEMENT" in graph.warnings
         assert len(graph.rooms) == 0
         assert len(graph.walls) == 3
+
+
+def test_t4_u27_camera_in_sub_threshold_sliver_is_pruned() -> None:
+    """A camera inside a <min_camera_cell_area_m2 sliver must not prevent sliver pruning."""
+    from laserscanverter.geometry.cellplan_milp import (
+        ArrangementCell,
+        AtomicEdge,
+        CellPlanConfig,
+        PlanarArrangement,
+        _cleanup_sliver_components,
+    )
+
+    verts = np.array([[0.0, 0.0], [0.6, 0.0], [0.6, 0.5], [0.0, 0.5]], dtype=np.float64)
+    sliver = ArrangementCell(
+        cell_id=0,
+        vertex_ids=(0, 1, 2, 3),
+        polygon_xy=verts,
+        area_m2=0.30,
+        centroid_xy=(0.3, 0.25),
+        edge_ids=(0, 1, 2, 3),
+        is_sliver=True,
+    )
+    arr = PlanarArrangement(
+        vertices_xy=verts,
+        edges=(
+            AtomicEdge(0, 0, 1, (0.0, 0.0), (0.6, 0.0), 0.6, frozenset({0}), None, 0, -1),
+            AtomicEdge(1, 1, 2, (0.6, 0.0), (0.6, 0.5), 0.5, frozenset({1}), None, 0, -1),
+            AtomicEdge(2, 2, 3, (0.6, 0.5), (0.0, 0.5), 0.6, frozenset({2}), None, 0, -1),
+            AtomicEdge(3, 3, 0, (0.0, 0.5), (0.0, 0.0), 0.5, frozenset({3}), None, 0, -1),
+        ),
+        cells=(sliver,),
+        sliver_count=1,
+    )
+    from dataclasses import replace
+
+    env = replace(
+        _make_envelope(-1.0, -1.0, 2.0, 2.0),
+        camera_origins_xy=np.array([[0.3, 0.25]], dtype=np.float64),
+    )
+    cells_on, _ = _cleanup_sliver_components(
+        arr,
+        np.array([True], dtype=bool),
+        np.array([True, True, True, True], dtype=bool),
+        np.array([0.9, 0.9, 0.9, 0.9], dtype=np.float64),
+        env,
+        CellPlanConfig(),
+    )
+    assert not bool(cells_on[0])

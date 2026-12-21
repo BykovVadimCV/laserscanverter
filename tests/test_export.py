@@ -733,12 +733,21 @@ def test_t5_u9_cross_storey_wall_conflict_resolution() -> None:
     w_lo_clash = _make_wall(
         6, (3.5, -4.0), (6.0, -4.0), thickness_m=0.36, z_bottom_m=-1.96, z_top_m=4.55
     )
+    w_lo_subfloor = _make_wall(
+        21, (0.99, -2.63), (0.99, -1.63), thickness_m=0.12, z_bottom_m=-1.81, z_top_m=1.73
+    )
     w_lo_atrium = _make_wall(
         9, (12.0, 0.0), (12.0, 4.0), thickness_m=0.30, z_bottom_m=-1.96, z_top_m=4.55
     )
     w_hi = _make_wall(12, (3.5, -4.0), (6.9, -4.0), thickness_m=0.12, z_bottom_m=1.83, z_top_m=4.54)
-    g1 = _make_graph(0, "L1", (w_lo_clash, w_lo_atrium), (), (), ())
-    g2 = _make_graph(1, "L2", (w_hi,), (), (), ())
+    w_hi_low = _make_wall(
+        34, (0.88, -1.06), (0.88, -2.64), thickness_m=0.35, z_bottom_m=1.55, z_top_m=4.31
+    )
+    from dataclasses import replace
+
+    g1 = _make_graph(0, "L1", (w_lo_clash, w_lo_subfloor, w_lo_atrium), (), (), ())
+    g2 = replace(_make_graph(1, "L2", (w_hi, w_hi_low), (), (), ()), z_floor_median_m=1.83)
     resolved = resolve_cross_storey_wall_conflicts(g1, g2)
     assert abs(resolved.walls[0].z_top_m - 1.83) < 1e-4
-    assert abs(resolved.walls[1].z_top_m - 4.55) < 1e-4
+    assert abs(resolved.walls[1].z_top_m - 1.55) < 1e-4
+    assert abs(resolved.walls[2].z_top_m - 4.55) < 1e-4
