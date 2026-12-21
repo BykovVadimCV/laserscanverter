@@ -854,15 +854,21 @@ def write_qa_report(
         median_support = 0.0
         min_support = 0.0
 
+    from laserscanverter.export.ifc4_archicad import compute_clear_room_geometry
+
     prior_default_count = sum(1 for wall in all_walls if wall.thickness_source == "prior_default")
     high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy >= 0.45)
     needs_review_count = sum(1 for wall in all_walls if wall_needs_review(wall))
     total_room_area_m2 = float(sum(room.area_m2 for room in all_rooms))
-    total_room_net_area_m2 = float(
-        sum(
-            room.net_area_m2 if room.net_area_m2 is not None else room.area_m2 for room in all_rooms
-        )
-    )
+    room_net_areas: list[tuple[WallTopologyGraph, Any, float]] = []
+    for graph in graphs:
+        for room in graph.rooms:
+            if room.net_area_m2 is not None:
+                net_a = float(room.net_area_m2)
+            else:
+                _, _, net_a, _ = compute_clear_room_geometry(room, graph.walls)
+            room_net_areas.append((graph, room, net_a))
+    total_room_net_area_m2 = float(sum(net_a for _, _, net_a in room_net_areas))
 
     plot_paths: list[str] = []
     if render_plots:
@@ -938,18 +944,17 @@ def write_qa_report(
             "total_net_area_m2": round(total_room_net_area_m2, 3),
             "items": [
                 {
+                    "level": graph.label,
                     "room_id": room.room_id,
                     "name": room.name,
                     "area_m2": round(room.area_m2, 3),
-                    "net_area_m2": round(
-                        room.net_area_m2 if room.net_area_m2 is not None else room.area_m2, 3
-                    ),
+                    "net_area_m2": round(net_a, 3),
                     "perimeter_m": round(room.perimeter_m, 3),
                     "z_floor_m": round(room.z_floor_m, 3),
                     "z_ceil_m": round(room.z_ceil_m, 3),
                     "seeded_by_cameras": room.seeded_by_cameras,
                 }
-                for room in all_rooms
+                for graph, room, net_a in room_net_areas
             ],
         },
     }

@@ -2412,3 +2412,61 @@ def test_t4_r3_real_scan_kzn_eclair() -> None:
         graph = solve_cellplan_milp(faces, (), sem, levels[0], voxel_field=vf)
     assert graph.milp_status == 0
     assert len(graph.walls) >= 4
+
+
+def test_t4_u26_three_face_empty_arrangement_retains_supported_walls() -> None:
+    """Three fitted faces with no closed cell retain all 3 walls and report EMPTY_ARRANGEMENT."""
+    from laserscanverter.geometry.cellplan_milp import CellPlanConfig
+
+    prob, _ = _make_synthetic_bev((-1.0, -1.0), 8.0, 6.0, default_class=0)
+    bev = _wrap_semantic_bev(prob, (-1.0, -1.0))
+    env = _make_envelope(-1.0, -1.0, 7.0, 5.0)
+    faces = (
+        WallFaceCandidate(
+            0,
+            (0.0, 0.0),
+            (5.0, 0.0),
+            (0.0, 1.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            1,
+            (5.0, 0.0),
+            (5.0, 4.0),
+            (-1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+        WallFaceCandidate(
+            2,
+            (0.0, 0.0),
+            (0.0, 4.0),
+            (1.0, 0.0),
+            0.0,
+            2.8,
+            300,
+            0.005,
+            0.9,
+            "adaptive_relative",
+            0.9,
+            None,
+        ),
+    )
+    for tau_edge in (0.20, 0.38, 0.60):
+        graph = solve_cellplan_milp(faces, (), bev, env, config=CellPlanConfig(tau_edge=tau_edge))
+        assert "EMPTY_ARRANGEMENT" in graph.warnings
+        assert len(graph.rooms) == 0
+        assert len(graph.walls) == 3

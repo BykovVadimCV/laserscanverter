@@ -671,3 +671,74 @@ def test_t5_u7_duplex_alignment_overlap_and_corner_retrim() -> None:
     assert abs(aligned.walls[1].p1_xy[1] - 0.05) < 1e-6
     assert abs(aligned.walls[3].p2_xy[1] - 0.05) < 1e-6
     assert abs(aligned.rooms[0].area_m2 - (5.0 * 3.95)) < 1e-3
+
+
+def test_t5_u8_acceptance_gate_and_narrow_recess_net_area_parity(tmp_path: Path) -> None:
+    """Verify acceptance gate rejects empty output and IFC/JSON NetFloorArea match on recesses."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.util.element as util_el
+
+    from laserscanverter.contracts import is_export_accepted
+
+    # Room with a narrow 0.15 m jog (smaller than wall thickness 0.35 m) that triggers fallback clip
+    t_w = 0.35
+    ring = [
+        (0.0, 0.0),
+        (6.0, 0.0),
+        (6.0, 2.0),
+        (5.85, 2.0),
+        (5.85, 4.0),
+        (0.0, 4.0),
+    ]
+    walls = tuple(
+        _make_wall(i, ring[i], ring[(i + 1) % len(ring)], thickness_m=t_w) for i in range(len(ring))
+    )
+    room = _make_room(0, "RecessRoom", ring, wall_ids=tuple(range(len(ring))))
+    g1 = _make_graph(0, "L1", walls, (), (), (room,))
+    manifest = _make_manifest()
+    ifc_path = export_ifc4_archicad((g1,), manifest, tmp_path / "recess.ifc")
+    audit = audit_ifc_export(ifc_path, (g1,), manifest)
+    assert is_export_accepted(audit)
+
+    art = write_qa_report(
+        (g1,),
+        audit,
+        ifc_path,
+        tmp_path / "qa_recess",
+        elapsed_total_s=0.2,
+        peak_host_ram_mb=10.0,
+    )
+    summary = json.loads(Path(art.qa_json_path).read_text(encoding="utf-8"))
+    model = ifcopenshell.open(str(ifc_path))
+    qto = util_el.get_pset(model.by_type("IfcSpace")[0], "Qto_SpaceBaseQuantities")
+    ifc_net = float(qto["NetFloorArea"])
+    ifc_gross = float(qto["GrossFloorArea"])
+    assert ifc_net < ifc_gross - 1.5  # Actually clipped against walls, not gross fallback
+    assert abs(summary["rooms"]["total_net_area_m2"] - ifc_net) < 0.01
+    assert abs(summary["rooms"]["items"][0]["net_area_m2"] - ifc_net) < 0.01
+
+    # Empty storey must be rejected by is_export_accepted
+    g_empty = _make_graph(0, "L1", (), (), (), ())
+    ifc_empty = export_ifc4_archicad((g_empty,), manifest, tmp_path / "empty.ifc")
+    audit_empty = audit_ifc_export(ifc_empty, (g_empty,), manifest)
+    assert audit_empty.schema_valid
+    assert not audit_empty.reconstruction_complete
+    assert not is_export_accepted(audit_empty)
+
+
+def test_t5_u9_cross_storey_wall_conflict_resolution() -> None:
+    """Clamp overlapping L1 wall to L2 z_bottom while preserving non-overlapping atrium wall."""
+    from laserscanverter.geometry.cellplan_milp import resolve_cross_storey_wall_conflicts
+
+    w_lo_clash = _make_wall(
+        6, (3.5, -4.0), (6.0, -4.0), thickness_m=0.36, z_bottom_m=-1.96, z_top_m=4.55
+    )
+    w_lo_atrium = _make_wall(
+        9, (12.0, 0.0), (12.0, 4.0), thickness_m=0.30, z_bottom_m=-1.96, z_top_m=4.55
+    )
+    w_hi = _make_wall(12, (3.5, -4.0), (6.9, -4.0), thickness_m=0.12, z_bottom_m=1.83, z_top_m=4.54)
+    g1 = _make_graph(0, "L1", (w_lo_clash, w_lo_atrium), (), (), ())
+    g2 = _make_graph(1, "L2", (w_hi,), (), (), ())
+    resolved = resolve_cross_storey_wall_conflicts(g1, g2)
+    assert abs(resolved.walls[0].z_top_m - 1.83) < 1e-4
+    assert abs(resolved.walls[1].z_top_m - 4.55) < 1e-4

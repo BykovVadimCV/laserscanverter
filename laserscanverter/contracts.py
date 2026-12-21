@@ -880,6 +880,18 @@ class IFCValidationResult:
             )
 
 
+def is_export_accepted(validation: IFCValidationResult) -> bool:
+    """Single canonical acceptance decision shared by CLI, pipeline, and benchmark gates."""
+    return bool(
+        validation.schema_valid
+        and validation.reconstruction_complete
+        and validation.brep_fallback_count == 0
+        and validation.missing_qa_pset_count == 0
+        and validation.orphan_filling_count == 0
+        and validation.geometry_roundtrip_valid
+    )
+
+
 @dataclass(frozen=True)
 class ParametricBIMArtifact:
     """Immutable end-to-end Tier 5 export and QA deliverable summary."""

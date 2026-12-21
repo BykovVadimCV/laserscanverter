@@ -201,6 +201,87 @@ def _inset_ring_by_walls(
     return shifted_pts
 
 
+def _clip_room_by_wall_footprints(
+    ext_ccw: np.ndarray,
+    holes_cw: tuple[np.ndarray, ...],
+    walls: tuple[WallSegment, ...],
+) -> tuple[np.ndarray, tuple[np.ndarray, ...], float, float] | None:
+    """Locally subtract same-storey straight wall footprints from a room polygon."""
+    try:
+        from shapely.geometry import LineString, Polygon
+        from shapely.ops import unary_union
+    except ImportError:
+        return None
+
+    room_poly = Polygon(ext_ccw.tolist(), [h.tolist() for h in holes_cw])
+    if not room_poly.is_valid:
+        room_poly = room_poly.buffer(0.0)
+    if room_poly.is_empty or room_poly.area <= 1e-4:
+        return None
+
+    wall_boxes = []
+    for w in walls:
+        if w.arc_radius_m is not None:
+            continue
+        p1 = np.asarray(w.p1_xy, dtype=np.float64)
+        p2 = np.asarray(w.p2_xy, dtype=np.float64)
+        if float(np.hypot(*(p2 - p1))) < 1e-4:
+            continue
+        half_t = 0.5 * float(w.thickness_m)
+        if half_t <= 1e-4:
+            continue
+        wb = LineString([tuple(p1), tuple(p2)]).buffer(
+            half_t, cap_style="square", join_style="mitre"
+        )
+        if not wb.is_empty and wb.intersects(room_poly):
+            wall_boxes.append(wb)
+
+    if not wall_boxes:
+        return None
+
+    clipped = room_poly.difference(unary_union(wall_boxes))
+    if clipped.is_empty:
+        return None
+
+    if clipped.geom_type == "MultiPolygon":
+        best_poly = max(clipped.geoms, key=lambda g: g.area)
+    elif clipped.geom_type == "GeometryCollection":
+        polys = [g for g in clipped.geoms if g.geom_type == "Polygon"]
+        if not polys:
+            return None
+        best_poly = max(polys, key=lambda g: g.area)
+    elif clipped.geom_type == "Polygon":
+        best_poly = clipped
+    else:
+        return None
+
+    if not best_poly.is_valid:
+        best_poly = best_poly.buffer(0.0)
+        if best_poly.geom_type == "MultiPolygon":
+            best_poly = max(best_poly.geoms, key=lambda g: g.area)
+    if best_poly.is_empty or best_poly.area <= 1e-4:
+        return None
+
+    ext_coords = np.asarray(best_poly.exterior.coords, dtype=np.float64)
+    if len(ext_coords) >= 2 and np.allclose(ext_coords[0], ext_coords[-1], atol=1e-9):
+        ext_coords = ext_coords[:-1]
+    if len(ext_coords) < 3:
+        return None
+    clear_ext = _orient_ring(ext_coords, ccw=True)
+
+    clear_holes: list[np.ndarray] = []
+    for interior in best_poly.interiors:
+        hc = np.asarray(interior.coords, dtype=np.float64)
+        if len(hc) >= 2 and np.allclose(hc[0], hc[-1], atol=1e-9):
+            hc = hc[:-1]
+        if len(hc) >= 3:
+            clear_holes.append(_orient_ring(hc, ccw=False))
+
+    net_area = float(best_poly.area)
+    net_perim = float(best_poly.exterior.length)
+    return clear_ext, tuple(clear_holes), net_area, net_perim
+
+
 def compute_clear_room_geometry(
     room: RoomPolygon,
     walls: tuple[WallSegment, ...],
@@ -211,27 +292,31 @@ def compute_clear_room_geometry(
     gross_area = abs(_signed_area_2d(ext_ccw)) - sum(abs(_signed_area_2d(h)) for h in holes_cw)
 
     clear_ext = _inset_ring_by_walls(ext_ccw, walls, is_hole=False)
-    if clear_ext is None:
-        return ext_ccw, holes_cw, float(room.area_m2), float(room.perimeter_m)
-
-    clear_holes: list[np.ndarray] = []
-    for h in holes_cw:
-        ch = _inset_ring_by_walls(h, walls, is_hole=True)
-        clear_holes.append(ch if ch is not None else h)
-
-    net_area = abs(_signed_area_2d(clear_ext)) - sum(abs(_signed_area_2d(h)) for h in clear_holes)
-    if net_area <= 1e-4 or net_area > gross_area + 1e-4:
-        return ext_ccw, holes_cw, float(room.area_m2), float(room.perimeter_m)
-
-    net_perim = float(
-        np.sum(
-            np.hypot(
-                np.diff(clear_ext[:, 0], append=clear_ext[0, 0]),
-                np.diff(clear_ext[:, 1], append=clear_ext[0, 1]),
-            )
+    if clear_ext is not None:
+        clear_holes: list[np.ndarray] = []
+        for h in holes_cw:
+            ch = _inset_ring_by_walls(h, walls, is_hole=True)
+            clear_holes.append(ch if ch is not None else h)
+        net_area = abs(_signed_area_2d(clear_ext)) - sum(
+            abs(_signed_area_2d(h)) for h in clear_holes
         )
-    )
-    return clear_ext, tuple(clear_holes), float(net_area), net_perim
+        if 1e-4 < net_area <= gross_area + 1e-4:
+            net_perim = float(
+                np.sum(
+                    np.hypot(
+                        np.diff(clear_ext[:, 0], append=clear_ext[0, 0]),
+                        np.diff(clear_ext[:, 1], append=clear_ext[0, 1]),
+                    )
+                )
+            )
+            return clear_ext, tuple(clear_holes), float(net_area), net_perim
+
+    # Local wall-footprint subtraction handles narrow recesses, pilasters, and shallow corners.
+    clipped = _clip_room_by_wall_footprints(ext_ccw, holes_cw, walls)
+    if clipped is not None and 1e-4 < clipped[2] <= gross_area + 1e-4:
+        return clipped
+
+    return ext_ccw, holes_cw, float(room.area_m2), float(room.perimeter_m)
 
 
 def _create_closed_polyline_2d(ifc_file: Any, ring_xy: np.ndarray) -> Any:

@@ -33,6 +33,7 @@ from laserscanverter.export.qa_report import (
 from laserscanverter.geometry.cellplan_milp import (
     CellPlanConfig,
     align_duplex_perimeter_walls,
+    resolve_cross_storey_wall_conflicts,
     solve_cellplan_milp,
 )
 from laserscanverter.geometry.hysac_fit import extract_hysac_wall_faces, fit_curved_bay_arcs
@@ -252,8 +253,8 @@ def _save_debug_topology(
                 "z_ceil_m": room.z_ceil_m,
                 "bounding_wall_ids": list(room.bounding_wall_ids),
                 "seeded_by_cameras": room.seeded_by_cameras,
-                "exterior_xy": np.round(room.exterior_xy, 4).tolist(),
-                "holes_xy": [np.round(h, 4).tolist() for h in room.holes_xy],
+                "exterior_xy": room.exterior_xy.tolist(),
+                "holes_xy": [h.tolist() for h in room.holes_xy],
             }
             for room in graph.rooms
         ],
@@ -454,12 +455,16 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                 edge_decisions_by_lvl.append(edge_dec)
             del density_maps
 
-            # Duplex perimeter alignment when >= 2 levels exist
+            # Duplex perimeter alignment & cross-storey clash resolution when >= 2 levels exist
             if len(raw_graphs) >= 2:
                 aligned_graphs = [raw_graphs[0]]
                 for idx in range(1, len(raw_graphs)):
                     aligned_graphs.append(
                         align_duplex_perimeter_walls(aligned_graphs[0], raw_graphs[idx])
+                    )
+                for idx in range(len(aligned_graphs) - 1):
+                    aligned_graphs[idx] = resolve_cross_storey_wall_conflicts(
+                        aligned_graphs[idx], aligned_graphs[idx + 1]
                     )
                 raw_graphs = aligned_graphs
 

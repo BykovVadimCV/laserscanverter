@@ -52,7 +52,7 @@ class CellPlanConfig:
     hull_clip_pad_m: float = 0.60
     snap_tol_m: float = 0.01
     sliver_area_m2: float = 0.04
-    min_camera_cell_area_m2: float = 0.25
+    min_camera_cell_area_m2: float = 0.95
     tau_edge: float = 0.38
     edge_cost_scale: float = 1.5
     solid_sem_weight: float = 0.35
@@ -1824,13 +1824,81 @@ def solve_cellplan_milp(
     n_edges = len(arrangement.edges)
 
     if n_cells == 0 or n_edges == 0:
+        partial_walls: list[WallSegment] = []
+        if cfg.retain_open_bay_walls:
+            for cl in centerlines:
+                cl_len = float(math.hypot(cl.p2_xy[0] - cl.p1_xy[0], cl.p2_xy[1] - cl.p1_xy[1]))
+                if (
+                    len(cl.source_face_ids) == 0
+                    or cl_len < cfg.open_span_min_length_m
+                    or cl.tile_support_frac < cfg.open_span_min_hysac_cov
+                ):
+                    continue
+                p0_arr = np.asarray(cl.p1_xy, dtype=np.float64)
+                p1_arr = np.asarray(cl.p2_xy, dtype=np.float64)
+                e_vec = p1_arr - p0_arr
+                e_norm = np.array([-e_vec[1] / cl_len, e_vec[0] / cl_len], dtype=np.float64)
+                pts_edge = np.vstack(
+                    (p0_arr + 0.25 * e_vec, p0_arr + 0.50 * e_vec, p0_arr + 0.75 * e_vec)
+                )
+                zf_m, zc_m = _query_wall_room_heights(
+                    pts_edge, e_norm, cl.thickness_m, envelope, cfg
+                )
+                z_bot = (
+                    float(np.median(zf_m))
+                    if np.any(np.isfinite(zf_m))
+                    else envelope.z_floor_median_m
+                )
+                z_top = (
+                    float(np.median(zc_m))
+                    if np.any(np.isfinite(zc_m))
+                    else envelope.z_ceil_median_m
+                )
+                if z_top <= z_bot + 0.20:
+                    z_bot, z_top = envelope.z_floor_median_m, envelope.z_ceil_median_m
+                _, _, e_ent, _ = _edge_per_u_semantic_support(
+                    cl.p1_xy,
+                    cl.p2_xy,
+                    semantic_bev,
+                    thickness_m=cl.thickness_m,
+                    band_pad_m=cfg.edge_band_pad_m,
+                )
+                partial_walls.append(
+                    WallSegment(
+                        wall_id=len(partial_walls),
+                        p1_xy=cl.p1_xy,
+                        p2_xy=cl.p2_xy,
+                        thickness_m=cl.thickness_m,
+                        thickness_source=cl.thickness_source,
+                        z_bottom_m=z_bot,
+                        z_top_m=z_top,
+                        is_external=True,
+                        left_face_offset_m=cl.left_face_offset_m,
+                        right_face_offset_m=cl.right_face_offset_m,
+                        arc_center_xy=None,
+                        arc_radius_m=None,
+                        arc_ccw=None,
+                        source_face_ids=cl.source_face_ids,
+                        tile_support_frac=cl.tile_support_frac,
+                        fit_rmse_m=cl.fit_rmse_m,
+                        mean_entropy=float(e_ent),
+                    )
+                )
+        partial_juncs = (
+            _classify_wall_junctions(partial_walls, join_tol_m=cfg.join_tol_m)
+            if partial_walls
+            else ()
+        )
+        med_p_rmse = (
+            float(np.median([w.fit_rmse_m for w in partial_walls])) if partial_walls else 0.0
+        )
         return WallTopologyGraph(
             schema_version="1.0",
             level_id=envelope.level_id,
             label=envelope.label,
             local_origin_shift=semantic_bev.local_origin_shift,
-            walls=(),
-            junctions=(),
+            walls=tuple(partial_walls),
+            junctions=partial_juncs,
             openings=(),
             rooms=(),
             face_candidates=tuple(faces),
@@ -1838,7 +1906,7 @@ def solve_cellplan_milp(
             milp_mip_gap=0.0,
             milp_cell_count=0,
             milp_solve_s=0.0,
-            median_wall_rmse_m=0.0,
+            median_wall_rmse_m=med_p_rmse,
             warnings=("EMPTY_ARRANGEMENT",),
             z_floor_median_m=float(envelope.z_floor_median_m),
             z_ceil_median_m=float(envelope.z_ceil_median_m),
@@ -2703,4 +2771,134 @@ def align_duplex_perimeter_walls(
         warnings=graph_l2.warnings,
         z_floor_median_m=graph_l2.z_floor_median_m,
         z_ceil_median_m=graph_l2.z_ceil_median_m,
+    )
+
+
+def _segments_2d_footprint_overlap(w_a: WallSegment, w_b: WallSegment, pad_m: float = 0.02) -> bool:
+    """Return True if two straight wall 2D footprints intersect."""
+    a0 = np.asarray(w_a.p1_xy, dtype=np.float64)
+    a1 = np.asarray(w_a.p2_xy, dtype=np.float64)
+    b0 = np.asarray(w_b.p1_xy, dtype=np.float64)
+    b1 = np.asarray(w_b.p2_xy, dtype=np.float64)
+    tol = 0.5 * (float(w_a.thickness_m) + float(w_b.thickness_m)) + pad_m
+    if (
+        max(a0[0], a1[0]) + tol < min(b0[0], b1[0])
+        or max(b0[0], b1[0]) + tol < min(a0[0], a1[0])
+        or max(a0[1], a1[1]) + tol < min(b0[1], b1[1])
+        or max(b0[1], b1[1]) + tol < min(a0[1], a1[1])
+    ):
+        return False
+    for t in np.linspace(0.0, 1.0, 9):
+        pt = a0 + t * (a1 - a0)
+        if _point_to_segment_dist(pt, b0, b1) <= tol:
+            return True
+    for t in np.linspace(0.0, 1.0, 9):
+        pt = b0 + t * (b1 - b0)
+        if _point_to_segment_dist(pt, a0, a1) <= tol:
+            return True
+    return False
+
+
+def resolve_cross_storey_wall_conflicts(
+    graph_lower: WallTopologyGraph,
+    graph_upper: WallTopologyGraph,
+    *,
+    z_overlap_tol_m: float = 0.05,
+) -> WallTopologyGraph:
+    """Clamp lower-storey walls where an upper-storey wall or room occupies the same volume."""
+    if not graph_lower.walls or (not graph_upper.walls and not graph_upper.rooms):
+        return graph_lower
+
+    upper_floor_ref = graph_upper.z_floor_median_m
+    if upper_floor_ref is None:
+        if graph_upper.rooms:
+            upper_floor_ref = float(np.median([r.z_floor_m for r in graph_upper.rooms]))
+        elif graph_upper.walls:
+            upper_floor_ref = float(np.median([w.z_bottom_m for w in graph_upper.walls]))
+        else:
+            return graph_lower
+
+    updated_walls: list[WallSegment] = []
+    changed = False
+    for w_lo in graph_lower.walls:
+        if w_lo.arc_radius_m is not None or w_lo.z_top_m <= upper_floor_ref + z_overlap_tol_m:
+            updated_walls.append(w_lo)
+            continue
+
+        clash_z: float | None = None
+        for w_hi in graph_upper.walls:
+            if w_hi.arc_radius_m is not None:
+                continue
+            if w_hi.z_bottom_m >= w_lo.z_top_m - z_overlap_tol_m:
+                continue
+            if _segments_2d_footprint_overlap(w_lo, w_hi):
+                z_cap = float(w_hi.z_bottom_m)
+                clash_z = z_cap if clash_z is None else min(clash_z, z_cap)
+
+        if clash_z is None and graph_upper.rooms:
+            a0 = np.asarray(w_lo.p1_xy, dtype=np.float64)
+            a1 = np.asarray(w_lo.p2_xy, dtype=np.float64)
+            for room_hi in graph_upper.rooms:
+                if room_hi.z_floor_m >= w_lo.z_top_m - z_overlap_tol_m:
+                    continue
+                if any(
+                    _point_in_polygon(
+                        float(a0[0] + t * (a1[0] - a0[0])),
+                        float(a0[1] + t * (a1[1] - a0[1])),
+                        room_hi.exterior_xy,
+                    )
+                    for t in (0.15, 0.50, 0.85)
+                ):
+                    z_cap = float(room_hi.z_floor_m)
+                    clash_z = z_cap if clash_z is None else min(clash_z, z_cap)
+
+        if clash_z is not None and clash_z < w_lo.z_top_m - 1e-4:
+            new_top = max(float(w_lo.z_bottom_m) + 0.25, clash_z)
+            if new_top < w_lo.z_top_m - 1e-4:
+                changed = True
+                updated_walls.append(
+                    WallSegment(
+                        wall_id=w_lo.wall_id,
+                        p1_xy=w_lo.p1_xy,
+                        p2_xy=w_lo.p2_xy,
+                        thickness_m=w_lo.thickness_m,
+                        thickness_source=w_lo.thickness_source,
+                        z_bottom_m=w_lo.z_bottom_m,
+                        z_top_m=new_top,
+                        is_external=w_lo.is_external,
+                        left_face_offset_m=w_lo.left_face_offset_m,
+                        right_face_offset_m=w_lo.right_face_offset_m,
+                        arc_center_xy=w_lo.arc_center_xy,
+                        arc_radius_m=w_lo.arc_radius_m,
+                        arc_ccw=w_lo.arc_ccw,
+                        source_face_ids=w_lo.source_face_ids,
+                        tile_support_frac=w_lo.tile_support_frac,
+                        fit_rmse_m=w_lo.fit_rmse_m,
+                        mean_entropy=w_lo.mean_entropy,
+                    )
+                )
+                continue
+        updated_walls.append(w_lo)
+
+    if not changed:
+        return graph_lower
+
+    return WallTopologyGraph(
+        schema_version=graph_lower.schema_version,
+        level_id=graph_lower.level_id,
+        label=graph_lower.label,
+        local_origin_shift=graph_lower.local_origin_shift,
+        walls=tuple(updated_walls),
+        junctions=graph_lower.junctions,
+        openings=graph_lower.openings,
+        rooms=graph_lower.rooms,
+        face_candidates=graph_lower.face_candidates,
+        milp_status=graph_lower.milp_status,
+        milp_mip_gap=graph_lower.milp_mip_gap,
+        milp_cell_count=graph_lower.milp_cell_count,
+        milp_solve_s=graph_lower.milp_solve_s,
+        median_wall_rmse_m=graph_lower.median_wall_rmse_m,
+        warnings=graph_lower.warnings,
+        z_floor_median_m=graph_lower.z_floor_median_m,
+        z_ceil_median_m=graph_lower.z_ceil_median_m,
     )
