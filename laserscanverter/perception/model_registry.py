@@ -207,6 +207,7 @@ def build_plannet_resnet34(
     n_classes: int = 8,
     width: int = 64,
     aux_channels: int = 0,
+    has_reg: bool = True,
 ) -> Any:
     """Construct pure-PyTorch native PlanNet matching simscan/net.py and best_wall.pt."""
     torch = _import_torch()
@@ -278,7 +279,7 @@ def build_plannet_resnet34(
             self.u0 = _UpBlock(w // 2, in_channels, w // 2)
             self.sem = nn.Conv2d(w // 2, n_classes, 1)
             self.aux = nn.Conv2d(w // 2, aux_channels, 1) if aux_channels else None
-            self.reg = nn.Conv2d(w // 2, 5, 1)
+            self.reg = nn.Conv2d(w // 2, 5, 1) if has_reg else None
 
         def forward(self, x: Any) -> dict[str, Any]:
             height, width_px = x.shape[-2:]
@@ -297,13 +298,12 @@ def build_plannet_resnet34(
             y = self.u1(y, s1)
             y = self.u0(y, s0)
             y = y[..., :height, :width_px]
-            reg = self.reg(y)
-            preds: dict[str, Any] = {
-                "sem": self.sem(y),
-                "dist": torch.sigmoid(reg[:, :1]),
-                "orient": F.normalize(reg[:, 1:3], dim=1, eps=1e-6),
-                "heights": torch.sigmoid(reg[:, 3:5]),
-            }
+            preds: dict[str, Any] = {"sem": self.sem(y)}
+            if self.reg is not None:
+                reg = self.reg(y)
+                preds["dist"] = torch.sigmoid(reg[:, :1])
+                preds["orient"] = F.normalize(reg[:, 1:3], dim=1, eps=1e-6)
+                preds["heights"] = torch.sigmoid(reg[:, 3:5])
             if self.aux is not None:
                 preds["aux"] = self.aux(y)
             return preds
@@ -560,6 +560,7 @@ def load_bev_model(
             n_classes=len(meta.class_names),
             width=width,
             aux_channels=aux_ch,
+            has_reg="reg.weight" in state_dict,
         )
         load_sd = state_dict
     elif meta.arch in ("smp_unet_resnet18", "smp_unet_resnet34", "smp_unet_resnet50"):

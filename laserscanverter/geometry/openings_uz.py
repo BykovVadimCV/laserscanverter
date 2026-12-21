@@ -613,7 +613,7 @@ def extract_wall_openings(
             )
             void_h = np.sum(clean_void & door_band, axis=1).astype(np.float64) * px
             recess_h = np.sum((clean_void | int_recess) & door_band, axis=1).astype(np.float64) * px
-            # Strong floor-grounded density void OR muted p_door (>=0.12) corroborated by >=2cm recess
+            # Strong floor-grounded void OR muted p_door (>=0.12) backed by >=2 cm recess
             door_col_raw = (void_h >= 1.65) | ((p_door >= 0.12) & (recess_h >= 1.65))
             d_lbl, n_d = ndimage.label(door_col_raw)
             for d_id in range(1, n_d + 1):
@@ -790,7 +790,8 @@ def extract_wall_openings(
             has_sem_or_prior = bool(float(np.max(p_open[c_slice])) >= cfg.sem_open_min) or bool(
                 matching_priors
             )
-            if (not has_sem_or_prior) and touches_floor:
+            has_phys_door = (not cw.wall.is_external) and bool(np.any(phys_door_cols[c_slice]))
+            if (not has_sem_or_prior) and (not has_phys_door) and touches_floor:
                 continue
 
             mean_pd = float(np.mean(p_door[c_slice]))

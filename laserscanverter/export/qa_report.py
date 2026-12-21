@@ -290,14 +290,14 @@ def _run_roundtrip_geometry_audit(
 
     # Map walls by (storey_name, wall_id) and by entity id for junction checks
     wall_by_key: dict[tuple[str, int], WallSegment] = {}
-    room_by_key: dict[tuple[str, str], float] = {}
+    room_by_key: dict[tuple[str, str], list[float]] = {}
     for graph in graphs:
         storey_label = graph.label or f"L{graph.level_id + 1}"
         for wall in graph.walls:
             wall_by_key[(storey_label, wall.wall_id)] = wall
         for room in graph.rooms:
             room_name = room.name or f"Room_{graph.level_id}_{room.room_id}"
-            room_by_key[(storey_label, room_name)] = float(room.area_m2)
+            room_by_key.setdefault((storey_label, room_name), []).append(float(room.area_m2))
 
     axis_world_by_ifc_id: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
@@ -416,14 +416,16 @@ def _run_roundtrip_geometry_audit(
         parent = util_element.get_aggregate(space_el)
         storey_name = str(getattr(parent, "Name", "") or "")
         room_key = (storey_name, str(space_el.Name or ""))
-        if room_key not in room_by_key:
-            continue
-        expected_area = room_by_key[room_key]
-        if expected_area <= 1e-4:
+        expected_list = room_by_key.get(room_key)
+        if not expected_list:
             continue
         got_area = _compute_space_floor_area_geom(space_el, ifc_geom)
         if got_area is None:
             errors.append(f"IfcSpace {space_el.Name}: failed to tessellate via ifcopenshell.geom")
+            continue
+        best_idx = min(range(len(expected_list)), key=lambda i: abs(got_area - expected_list[i]))
+        expected_area = expected_list.pop(best_idx)
+        if expected_area <= 1e-4:
             continue
         rel_err = abs(got_area - expected_area) / expected_area
         max_space_rel_err = max(max_space_rel_err, rel_err)
@@ -521,11 +523,6 @@ def audit_ifc_export(
     door_expected = sum(1 for g in graphs for op in g.openings if op.kind == "door")
     window_expected = sum(1 for g in graphs for op in g.openings if op.kind == "window")
     space_expected = sum(len(g.rooms) for g in graphs)
-    expected_stair_voids = (
-        sum(len(voids) for voids in stair_voids_by_level.values())
-        if stair_voids_by_level
-        else stair_void_count_ifc
-    )
 
     return IFCValidationResult(
         schema_valid=schema_valid,

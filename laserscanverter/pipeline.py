@@ -121,7 +121,12 @@ def _extract_stairwell_voids(
             ys, xs = np.nonzero(labeled == comp_id)
             if len(xs) < min_px:
                 continue
-            pts_xy = np.column_stack([ox + (xs + 0.5) * px_m, oy + (ys + 0.5) * px_m])
+            pts_xy = np.column_stack(
+                [
+                    ox + (xs + 0.5) * px_m,
+                    oy + (bundle.shape_hw[0] - 1 - ys + 0.5) * px_m,
+                ]
+            )
             if len(pts_xy) >= 3:
                 try:
                     hull = ConvexHull(pts_xy)
@@ -155,7 +160,7 @@ def _build_other_level_overlap_mask(
     tx0, ty0 = raster.origin_xy
     t_cell = raster.pixel_m
     xs = tx0 + (np.arange(w_bev, dtype=np.float64) + 0.5) * t_cell
-    ys = ty0 + (np.arange(h_bev, dtype=np.float64) + 0.5) * t_cell
+    ys = ty0 + (h_bev - 1 - np.arange(h_bev, dtype=np.float64) + 0.5) * t_cell
     grid_x, grid_y = np.meshgrid(xs, ys)
 
     for other in all_envs:
@@ -283,8 +288,9 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                         station.station_id, need_normals=True, reuse_buffers=True
                     ):
                         if filt is not None and len(chunk.xyz) > 0:
-                            keep = filt.filter_chunk(chunk.xyz)
-                            if not np.all(keep):
+                            virtual_mask = filt.filter_chunk(chunk)
+                            if np.any(virtual_mask):
+                                keep = ~virtual_mask
                                 chunk = dataclasses.replace(
                                     chunk,
                                     xyz=chunk.xyz[keep],
@@ -297,6 +303,9 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                                         else None
                                     ),
                                     rgb=chunk.rgb[keep] if chunk.rgb is not None else None,
+                                    row_col=(
+                                        chunk.row_col[keep] if chunk.row_col is not None else None
+                                    ),
                                 )
                         voxel_core.accumulate_chunk(chunk)
                         del chunk
@@ -400,8 +409,13 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             ]
             if any(len(graph.walls) > 0 for graph in raw_graphs):
                 for chunk in stream.iter_all_chunks(reuse_buffers=True):
+                    virtual_mask = None
+                    if is_structured and reflection_filters:
+                        stn_filter = reflection_filters.get(chunk.station_id)
+                        if stn_filter is not None and len(chunk.xyz) > 0:
+                            virtual_mask = stn_filter.filter_chunk(chunk)
                     for profiler in profilers:
-                        profiler.accumulate_chunk(chunk)
+                        profiler.accumulate_chunk(chunk, virtual_mask=virtual_mask)
                     del chunk
 
             final_graphs: list[WallTopologyGraph] = []

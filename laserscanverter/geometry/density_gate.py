@@ -371,6 +371,8 @@ def evaluate_structured_wall_tiles(
         )
     if valid_tile_mask is not None and valid_tile_mask.shape != (n_u, n_v):
         raise ValueError(f"valid_tile_mask shape {valid_tile_mask.shape} != {(n_u, n_v)}")
+    if n_s == 0 or n_u == 0 or n_v == 0:
+        return np.zeros((n_u, n_v), dtype=bool), 0.0
     n_norm = math.hypot(wall_normal[0], wall_normal[1])
     if not math.isfinite(n_norm) or abs(n_norm - 1.0) > 1e-2:
         raise ValueError(f"wall_normal must be unit length, got norm={n_norm}")

@@ -2347,16 +2347,26 @@ def _prune_dangling_spurs(walls: list[WallSegment], config: CellPlanConfig) -> l
             if w.thickness_m >= 0.20 and w.tile_support_frac >= 0.70:
                 continue
 
+            p1_arr = np.asarray(w.p1_xy, dtype=np.float64)
+            p2_arr = np.asarray(w.p2_xy, dtype=np.float64)
             deg_p1 = 0
             deg_p2 = 0
             for j, other in enumerate(current):
                 if j == idx:
                     continue
-                for pt in (other.p1_xy, other.p2_xy):
-                    if math.hypot(w.p1_xy[0] - pt[0], w.p1_xy[1] - pt[1]) <= tol:
+                if other.arc_radius_m is None:
+                    oa = np.asarray(other.p1_xy, dtype=np.float64)
+                    ob = np.asarray(other.p2_xy, dtype=np.float64)
+                    if _point_to_segment_dist(p1_arr, oa, ob) <= tol:
                         deg_p1 += 1
-                    if math.hypot(w.p2_xy[0] - pt[0], w.p2_xy[1] - pt[1]) <= tol:
+                    if _point_to_segment_dist(p2_arr, oa, ob) <= tol:
                         deg_p2 += 1
+                else:
+                    for pt in (other.p1_xy, other.p2_xy):
+                        if math.hypot(w.p1_xy[0] - pt[0], w.p1_xy[1] - pt[1]) <= tol:
+                            deg_p1 += 1
+                        if math.hypot(w.p2_xy[0] - pt[0], w.p2_xy[1] - pt[1]) <= tol:
+                            deg_p2 += 1
             if deg_p1 == 0 or deg_p2 == 0:
                 current.pop(idx)
                 changed = True
