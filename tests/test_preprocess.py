@@ -952,6 +952,52 @@ def test_t2_u10_upper_floor_perimeter_collar_clamps_l1_wall_keeps_atrium() -> No
     assert abs(float(zc_atrium[0]) - 5.90) <= 0.15
 
 
+def test_t2_u11_story_base_nms_prevents_sub_story_split() -> None:
+    """Secondary horizontal slab 0.87 m above L2 floor must not split L2 into bogus L2+L3."""
+    rng = np.random.default_rng(111)
+    step = 0.08
+    # L1: floor at -1.35 m, ceiling at 1.20 m
+    fl_l1 = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (-1.35, -1.35), step, rng, noise_m=0.002)
+    cl_l1 = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (1.20, 1.20), step, rng, noise_m=0.002)
+    # Landing/porch at 0.20 m (within 1.80 m of both L1 and L2 — previously broke single-linkage)
+    landing = _sample_plane_grid((0.0, 2.5), (0.0, 2.5), (0.20, 0.20), step, rng, noise_m=0.002)
+    # L2: real floor at 1.83 m, tabletop/counter slab at 2.70 m (0.87 m above L2), ceiling at 4.56 m
+    fl_l2 = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (1.83, 1.83), step, rng, noise_m=0.002)
+    counter_l2 = _sample_plane_grid((0.5, 5.5), (0.5, 4.5), (2.70, 2.70), step, rng, noise_m=0.002)
+    cl_l2 = _sample_plane_grid((0.0, 8.0), (0.0, 6.0), (4.56, 4.56), step, rng, noise_m=0.002)
+    walls_box = np.vstack(
+        (
+            _sample_plane_grid((0.0, 8.0), (0.0, 0.0), (-1.35, 4.56), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 8.0), (6.0, 6.0), (-1.35, 4.56), step, rng, noise_m=0.002),
+            _sample_plane_grid((0.0, 0.0), (0.0, 6.0), (-1.35, 4.56), step, rng, noise_m=0.002),
+            _sample_plane_grid((8.0, 8.0), (0.0, 6.0), (-1.35, 4.56), step, rng, noise_m=0.002),
+        )
+    )
+    core = StreamingVoxelCore(voxel_m=0.03)
+    core.accumulate_chunk(
+        PointChunk(
+            station_id=0,
+            chunk_index=0,
+            xyz=np.vstack((fl_l1, cl_l1, landing, fl_l2, counter_l2, cl_l2, walls_box)),
+        )
+    )
+    manifest = _make_manifest(
+        camera_centers=(
+            (4.0, 3.0, -0.10),
+            (2.0, 3.0, 3.05),
+            (5.0, 3.0, 3.10),
+        )
+    )
+    vf = core.finalize(manifest)
+    levels = isolate_levels(vf, manifest, LevelIsolationConfig())
+    assert len(levels) == 2
+    l1, l2 = levels
+    assert abs(l1.z_floor_median_m - (-1.35)) <= 0.10
+    assert abs(l2.z_floor_median_m - 1.83) <= 0.10
+    assert abs(l2.z_ceil_median_m - 4.56) <= 0.15
+    assert (l2.z_ceil_median_m - l2.z_floor_median_m) >= 2.50
+
+
 def test_t2_r1_real_scan_4012() -> None:
     path = _require_real_e57("4012_Mikluhi-Maklaya-3-793.e57")
     tracemalloc.start()

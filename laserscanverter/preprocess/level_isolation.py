@@ -387,6 +387,7 @@ def _detect_story_bases(
     *,
     open_ceiling: bool = False,
     has_oriented_normals: bool = False,
+    camera_origins: np.ndarray | None = None,
 ) -> list[float]:
     if not np.any(int_floor_horiz_mask):
         return []
@@ -477,16 +478,30 @@ def _detect_story_bases(
     if not floor_modes:
         return []
 
-    # Merge floor modes within < 1.80 m into a single story base (keeping dominant mode elevation).
-    floor_modes.sort(key=lambda pair: pair[0])
-    merged_groups: list[list[tuple[float, float]]] = [[floor_modes[0]]]
-    for z_peak, area in floor_modes[1:]:
-        if z_peak - merged_groups[-1][0][0] < config.story_merge_sep_m:
-            merged_groups[-1].append((z_peak, area))
-        else:
-            merged_groups.append([(z_peak, area)])
+    # Dominant-peak greedy 1D NMS enforces |z_i - z_j| >= story_merge_sep_m (1.80 m).
+    # When tripod-height camera origins exist, boost modes backed by stations 0.65..2.10 m above.
+    cam_z = (
+        camera_origins[:, 2]
+        if (camera_origins is not None and len(camera_origins) > 0)
+        else np.empty(0, dtype=np.float64)
+    )
+    scored: list[tuple[float, float, float]] = []
+    for z_peak, local_area in floor_modes:
+        tripod_cams = (
+            int(np.sum((cam_z >= z_peak + 0.65) & (cam_z <= z_peak + 2.10)))
+            if cam_z.size > 0
+            else 0
+        )
+        score = float(local_area) * (1.0 + 0.5 * tripod_cams)
+        scored.append((score, z_peak, local_area))
+    scored.sort(key=lambda item: item[0], reverse=True)
 
-    return [max(group, key=lambda pair: pair[1])[0] for group in merged_groups]
+    kept_bases: list[float] = []
+    for _, z_peak, _ in scored:
+        if all(abs(z_peak - z_k) >= config.story_merge_sep_m for z_k in kept_bases):
+            kept_bases.append(z_peak)
+    kept_bases.sort()
+    return kept_bases
 
 
 def _inpaint_grid(
@@ -583,6 +598,7 @@ def isolate_levels(
         cfg,
         open_ceiling=open_ceiling,
         has_oriented_normals=has_oriented_normals,
+        camera_origins=camera_origins,
     )
 
     hf_cell = cfg.hf_cell_m
@@ -711,7 +727,7 @@ def isolate_levels(
 
     primary_idx = int(np.argmax([cand[3] for cand in floor_candidates]))
     primary_area_m2 = floor_candidates[primary_idx][3]
-    kept_stories = [
+    kept_raw = [
         cand
         for idx, cand in enumerate(floor_candidates)
         if idx == primary_idx
@@ -720,6 +736,15 @@ def isolate_levels(
             and cand[3] >= cfg.min_story_area_frac * primary_area_m2
         )
     ]
+    # Enforce >= story_merge_sep_m between refined median floors (keeping larger-area story).
+    kept_raw.sort(key=lambda cand: cand[3], reverse=True)
+    kept_stories: list[tuple[float, np.ndarray, np.ndarray, float]] = []
+    kept_meds: list[float] = []
+    for cand in kept_raw:
+        z_med = float(np.nanmedian(cand[1][cand[2]])) if np.any(cand[2]) else float(cand[0])
+        if all(abs(z_med - m) >= cfg.story_merge_sep_m for m in kept_meds):
+            kept_stories.append(cand)
+            kept_meds.append(z_med)
     kept_stories.sort(key=lambda cand: cand[0])
     kept_bases = [cand[0] for cand in kept_stories]
 
