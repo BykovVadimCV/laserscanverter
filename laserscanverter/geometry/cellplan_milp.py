@@ -2303,10 +2303,11 @@ def solve_cellplan_milp(
                     "strong_open_span": bool(eid in strong_open_edges),
                     "milp_selected": bool(active_edges[eid]),
                     "final_wall_id": (
-                        int(mapped_wall_ids_by_edge[eid])
-                        if eid in mapped_wall_ids_by_edge
+                        int(mapped_wall_ids_by_edge[eid][0])
+                        if mapped_wall_ids_by_edge.get(eid)
                         else None
                     ),
+                    "final_wall_ids": [int(w) for w in mapped_wall_ids_by_edge.get(eid, ())],
                 }
             )
 
