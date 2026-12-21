@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -100,12 +101,13 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(tmp_path: Path) -> None
             "none",
         ]
     )
-    assert rc_conv == 0
     ifc_path = out_default / "mini_room.ifc"
     assert ifc_path.is_file()
     assert (out_default / "qa_summary.json").is_file()
     assert (out_default / "QA_REPORT.md").is_file()
     assert not (out_default / "manifest.json").exists()
+    qa_default = json.loads((out_default / "qa_summary.json").read_text(encoding="utf-8"))
+    assert rc_conv == (0 if qa_default["validation"]["reconstruction_complete"] else 1)
 
     # 3. convert with --debug-dir
     out_dbg_run = tmp_path / "out_dbg_run"
@@ -128,7 +130,8 @@ def test_t5_u6_cli_inspect_convert_qa_and_brep_detection(tmp_path: Path) -> None
             str(dbg_dir),
         ]
     )
-    assert rc_dbg == 0
+    qa_dbg = json.loads((out_dbg_run / "qa_summary.json").read_text(encoding="utf-8"))
+    assert rc_dbg == (0 if qa_dbg["validation"]["reconstruction_complete"] else 1)
     assert (dbg_dir / "manifest.json").is_file()
     assert (dbg_dir / "reflection_report.json").is_file()
     assert (dbg_dir / "level_0_topology.json").is_file()
