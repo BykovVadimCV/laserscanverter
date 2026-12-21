@@ -86,6 +86,9 @@ class CellPlanConfig:
     min_split_end_margin_m: float = 0.35
     opening_shift_prob_min: float = 0.30
     arc_max_sagitta_proxy_m: float = 0.03
+    retain_open_bay_walls: bool = True
+    open_span_min_hysac_cov: float = 0.50
+    open_span_min_length_m: float = 0.80
 
 
 @dataclass(frozen=True)
@@ -1601,31 +1604,68 @@ def _trace_room_polygons(
                     else:
                         bound_wall_ids.add(mapped_wids)
 
-        # Trace all boundary loops (positive area = CCW exterior, negative = CW interior hole).
+        # Trace simple boundary loops using leftmost-turn selection at pinch vertices.
         used_he: set[tuple[int, int]] = set()
         loops: list[tuple[float, np.ndarray]] = []
+        verts_xy = arrangement.vertices_xy
+
+        def _pick_leftmost_next(
+            prev_v: int, cur_v: int, candidates: list[int], verts: np.ndarray = verts_xy
+        ) -> int:
+            if len(candidates) == 1:
+                return candidates[0]
+            in_vec = verts[prev_v] - verts[cur_v]
+            in_ang = math.atan2(float(in_vec[1]), float(in_vec[0]))
+            best_t = candidates[0]
+            best_turn = 1e9
+            for cand_v in candidates:
+                out_vec = verts[cand_v] - verts[cur_v]
+                out_ang = math.atan2(float(out_vec[1]), float(out_vec[0]))
+                # Smallest positive CW angle from incoming reverse vector keeps interior on left.
+                turn = (in_ang - out_ang) % (2.0 * math.pi)
+                if turn < 1e-9:
+                    turn = 2.0 * math.pi
+                if turn < best_turn:
+                    best_turn = turn
+                    best_t = cand_v
+            return best_t
+
         for start_v, targets in boundary_next.items():
             for nxt_v in targets:
                 if (start_v, nxt_v) in used_he:
                     continue
                 loop_vs = [start_v]
+                pos_in_loop: dict[int, int] = {start_v: 0}
                 used_he.add((start_v, nxt_v))
+                prev_v = start_v
                 cur = nxt_v
                 while cur != start_v and len(loop_vs) <= len(arrangement.edges) * 2 + 4:
-                    loop_vs.append(cur)
+                    if cur in pos_in_loop:
+                        split_idx = pos_in_loop[cur]
+                        sub_vs = loop_vs[split_idx:]
+                        if len(sub_vs) >= 3:
+                            sub_poly = verts_xy[sub_vs]
+                            loops.append((_polygon_signed_area(sub_poly), sub_poly.copy()))
+                        for drop_v in loop_vs[split_idx + 1 :]:
+                            pos_in_loop.pop(drop_v, None)
+                        loop_vs = loop_vs[: split_idx + 1]
+                    else:
+                        pos_in_loop[cur] = len(loop_vs)
+                        loop_vs.append(cur)
                     cands = [t for t in boundary_next.get(cur, ()) if (cur, t) not in used_he]
                     if not cands:
                         break
-                    nxt = cands[0]
+                    nxt = _pick_leftmost_next(prev_v, cur, cands)
                     used_he.add((cur, nxt))
+                    prev_v = cur
                     cur = nxt
                 if cur == start_v and len(loop_vs) >= 3:
-                    poly = arrangement.vertices_xy[loop_vs]
+                    poly = verts_xy[loop_vs]
                     loops.append((_polygon_signed_area(poly), poly.copy()))
 
         if not loops:
             continue
-        pos_loops = [(a, p) for a, p in loops if a > 0.0]
+        pos_loops = [(a, p) for a, p in loops if a > 1e-4]
         if not pos_loops:
             continue
         ext_area, ext_poly = max(pos_loops, key=lambda loop_pair: loop_pair[0])
@@ -1691,6 +1731,7 @@ def solve_cellplan_milp(
     config: CellPlanConfig | None = None,
     panorama_priors: Sequence[PanoramaOpeningPrior] = (),
     edge_diagnostics: list[tuple[tuple[float, float], tuple[float, float], float]] | None = None,
+    edge_decisions_out: list[dict[str, object]] | None = None,
 ) -> WallTopologyGraph:
     """Build 2D vector arrangement, solve HiGHS MILP, and emit watertight WallTopologyGraph."""
     cfg = config if config is not None else CellPlanConfig()
@@ -1799,6 +1840,8 @@ def solve_cellplan_milp(
             milp_solve_s=0.0,
             median_wall_rmse_m=0.0,
             warnings=("EMPTY_ARRANGEMENT",),
+            z_floor_median_m=float(envelope.z_floor_median_m),
+            z_ceil_median_m=float(envelope.z_ceil_median_m),
         )
 
     # 2. Build uncertainty-weighted cell data terms, outer-margin clamp, and room anchors.
@@ -1942,6 +1985,52 @@ def solve_cellplan_milp(
                 (edge.p0_xy, edge.p1_xy, float(cost_vec[n_cells + edge.edge_id]))
             )
 
+    strong_open_edges: set[int] = set()
+    if cfg.retain_open_bay_walls:
+        vert_deg: dict[int, int] = defaultdict(int)
+        for edge in arrangement.edges:
+            vert_deg[edge.v0] += 1
+            vert_deg[edge.v1] += 1
+        h_bev, w_bev = semantic_bev.shape_hw
+        ox_b, oy_b = semantic_bev.origin_xy
+        px_b = semantic_bev.pixel_m
+        for edge in arrangement.edges:
+            if edge.arc_group_id is not None:
+                continue
+            eid = edge.edge_id
+            bsid = edge_best_sid.get(eid, -1)
+            has_src_face = bsid >= 0 and bool(seg_meta[bsid]["source_face_ids"])
+            if not (
+                has_src_face
+                and edge.length_m >= cfg.open_span_min_length_m
+                and edge_hysac_cov[eid] >= cfg.open_span_min_hysac_cov
+                and cost_vec[n_cells + eid] < 0.0
+                and (vert_deg[edge.v0] >= 2 or vert_deg[edge.v1] >= 2)
+            ):
+                continue
+            # Require interior room evidence on at least one side (drops detached outdoor faces).
+            ep0 = np.array(edge.p0_xy, dtype=np.float64)
+            ep1 = np.array(edge.p1_xy, dtype=np.float64)
+            ed = ep1 - ep0
+            en = np.array([-ed[1], ed[0]], dtype=np.float64) / max(edge.length_m, 1e-6)
+            probe_off = 0.5 * float(seg_meta[bsid]["thickness_m"]) + 0.25
+            t_samples = np.linspace(0.15, 0.85, 7)
+            base_pts = ep0[None, :] + t_samples[:, None] * ed[None, :]
+            has_room_side = False
+            for sign in (-1.0, 1.0):
+                q_pts = base_pts + (sign * probe_off) * en[None, :]
+                jj = np.floor((q_pts[:, 0] - ox_b) / px_b).astype(np.int64)
+                ii = h_bev - 1 - np.floor((q_pts[:, 1] - oy_b) / px_b).astype(np.int64)
+                ok = (ii >= 0) & (ii < h_bev) & (jj >= 0) & (jj < w_bev)
+                if np.any(ok):
+                    p_rm = float(np.mean(semantic_bev.prob[1, ii[ok], jj[ok]]))
+                    p_ot = float(np.mean(semantic_bev.prob[0, ii[ok], jj[ok]]))
+                    if p_rm >= 0.35 and p_rm > p_ot:
+                        has_room_side = True
+                        break
+            if has_room_side:
+                strong_open_edges.add(eid)
+
     # 4. Sparse HiGHS constraints: watertight boundary coupling + curved arc equality.
     rows: list[int] = []
     cols: list[int] = []
@@ -1953,6 +2042,7 @@ def solve_cellplan_milp(
     for edge in arrangement.edges:
         y_col = n_cells + edge.edge_id
         cl, cr = edge.cell_left, edge.cell_right
+        allow_open = (edge.arc_group_id is not None) or (edge.edge_id in strong_open_edges)
         if cl >= 0 and cr >= 0:
             # x_cl - x_cr - y_e <= 0
             rows.extend((row_id, row_id, row_id))
@@ -1968,7 +2058,7 @@ def solve_cellplan_milp(
             c_lb.append(-np.inf)
             c_ub.append(0.0)
             row_id += 1
-            if edge.arc_group_id is None:
+            if not allow_open:
                 # y_e - x_cl - x_cr <= 0 -> outside-outside edges stay OFF
                 rows.extend((row_id, row_id, row_id))
                 cols.extend((y_col, cl, cr))
@@ -1983,7 +2073,7 @@ def solve_cellplan_milp(
             c_lb.append(-np.inf)
             c_ub.append(0.0)
             row_id += 1
-            if edge.arc_group_id is None:
+            if not allow_open:
                 # y_e - x_cl <= 0
                 rows.extend((row_id, row_id))
                 cols.extend((y_col, cl))
@@ -1998,7 +2088,7 @@ def solve_cellplan_milp(
             c_lb.append(-np.inf)
             c_ub.append(0.0)
             row_id += 1
-            if edge.arc_group_id is None:
+            if not allow_open:
                 # y_e - x_cr <= 0
                 rows.extend((row_id, row_id))
                 cols.extend((y_col, cr))
@@ -2006,7 +2096,7 @@ def solve_cellplan_milp(
                 c_lb.append(-np.inf)
                 c_ub.append(0.0)
                 row_id += 1
-        elif edge.arc_group_id is None:
+        elif not allow_open:
             ub[y_col] = 0.0
 
     # Equality tie for K-chord proxy edges sharing an arc_group_id.
@@ -2091,7 +2181,7 @@ def solve_cellplan_milp(
 
         in_l = edge.cell_left >= 0 and bool(active_cells[edge.cell_left])
         in_r = edge.cell_right >= 0 and bool(active_cells[edge.cell_right])
-        is_ext = in_l != in_r
+        is_ext = (in_l != in_r) or (not in_l and not in_r)
 
         # Pick best overlapping source segment metadata.
         best_sid = edge_best_sid.get(
@@ -2119,7 +2209,7 @@ def solve_cellplan_milp(
             right_off = -0.5 * thickness
             t_src = "prior_default"
             src_fids = ()
-            rmse = 0.01
+            rmse = 0.0
             tsup = 0.0
 
         e_p0 = np.array(edge.p0_xy, dtype=np.float64)
@@ -2196,15 +2286,47 @@ def solve_cellplan_milp(
     mapped_wall_ids_by_edge = _map_edges_to_split_walls(
         arrangement, active_edges, split_walls, cfg.join_tol_m
     )
+    if edge_decisions_out is not None:
+        for edge in arrangement.edges:
+            eid = edge.edge_id
+            bsid = edge_best_sid.get(eid, -1)
+            has_src_face = bsid >= 0 and bool(seg_meta[bsid]["source_face_ids"])
+            edge_decisions_out.append(
+                {
+                    "edge_id": int(eid),
+                    "p0_xy": [round(float(edge.p0_xy[0]), 4), round(float(edge.p0_xy[1]), 4)],
+                    "p1_xy": [round(float(edge.p1_xy[0]), 4), round(float(edge.p1_xy[1]), 4)],
+                    "length_m": round(float(edge.length_m), 4),
+                    "cost": round(float(cost_vec[n_cells + eid]), 4),
+                    "hysac_cov": round(float(edge_hysac_cov[eid]), 4),
+                    "has_source_face": bool(has_src_face),
+                    "strong_open_span": bool(eid in strong_open_edges),
+                    "milp_selected": bool(active_edges[eid]),
+                    "final_wall_id": (
+                        int(mapped_wall_ids_by_edge[eid])
+                        if eid in mapped_wall_ids_by_edge
+                        else None
+                    ),
+                }
+            )
+
     rooms = _trace_room_polygons(
         arrangement, active_cells, active_edges, cell_room_probs, envelope, mapped_wall_ids_by_edge
     )
-    med_rmse = float(np.median([w.fit_rmse_m for w in split_walls])) if split_walls else 0.0
+    measured_rmses = [
+        w.fit_rmse_m
+        for w in split_walls
+        if (w.arc_radius_m is not None or len(w.source_face_ids) > 0)
+    ]
+    med_rmse = float(np.median(measured_rmses)) if measured_rmses else 0.0
     mip_gap = (
         float(milp_res.mip_gap)
         if hasattr(milp_res, "mip_gap") and milp_res.mip_gap is not None
         else 0.0
     )
+    solve_warnings: list[str] = []
+    if len(rooms) == 0 and len(split_walls) > 0:
+        solve_warnings.append("INCOMPLETE_ROOM_CLOSURE")
 
     return WallTopologyGraph(
         schema_version="1.0",
@@ -2221,7 +2343,9 @@ def solve_cellplan_milp(
         milp_cell_count=n_cells,
         milp_solve_s=solve_s,
         median_wall_rmse_m=med_rmse,
-        warnings=(),
+        warnings=tuple(solve_warnings),
+        z_floor_median_m=float(envelope.z_floor_median_m),
+        z_ceil_median_m=float(envelope.z_ceil_median_m),
     )
 
 
@@ -2380,24 +2504,27 @@ def align_duplex_perimeter_walls(
     *,
     max_angle_deg: float = 1.5,
     max_offset_m: float = 0.06,
+    min_longitudinal_overlap_m: float = 0.30,
+    join_tol_m: float = 0.02,
 ) -> WallTopologyGraph:
-    """Snap L2 exterior axes within <= 1.5 deg and <= 0.06 m onto L1 exterior datum."""
+    """Snap overlapping L2 exterior axes onto L1 datum, re-trim corners, and rebuild rooms."""
     ext_l1 = [w for w in graph_l1.walls if w.is_external and w.arc_radius_m is None]
     if not ext_l1:
         return graph_l2
 
     cos_min = math.cos(math.radians(max_angle_deg))
-    aligned_walls: list[WallSegment] = []
-    for w2 in graph_l2.walls:
+    orig_walls = list(graph_l2.walls)
+    shifts: list[np.ndarray] = [np.zeros(2, dtype=np.float64) for _ in orig_walls]
+    moved_any = False
+
+    for idx, w2 in enumerate(orig_walls):
         if not w2.is_external or w2.arc_radius_m is not None:
-            aligned_walls.append(w2)
             continue
         p1 = np.array(w2.p1_xy, dtype=np.float64)
         p2 = np.array(w2.p2_xy, dtype=np.float64)
         d2 = p2 - p1
         l2 = float(np.hypot(d2[0], d2[1]))
         if l2 < 1e-4:
-            aligned_walls.append(w2)
             continue
         u2 = d2 / l2
 
@@ -2413,6 +2540,11 @@ def align_duplex_perimeter_walls(
             u1 = d1 / l1
             if abs(float(np.dot(u1, u2))) < cos_min:
                 continue
+            t1 = float(np.dot(p1 - q1, u1))
+            t2 = float(np.dot(p2 - q1, u1))
+            ov = min(l1, max(t1, t2)) - max(0.0, min(t1, t2))
+            if ov < min_longitudinal_overlap_m:
+                continue
             n1 = np.array([-u1[1], u1[0]], dtype=np.float64)
             mid2 = 0.5 * (p1 + p2)
             signed_off = float(np.dot(mid2 - q1, n1))
@@ -2420,34 +2552,138 @@ def align_duplex_perimeter_walls(
                 best_dist = abs(signed_off)
                 best_shift = -signed_off * n1
 
-        if best_shift is not None:
-            np1 = p1 + best_shift
-            np2 = p2 + best_shift
-            aligned_walls.append(
-                WallSegment(
-                    wall_id=w2.wall_id,
-                    p1_xy=(float(np1[0]), float(np1[1])),
-                    p2_xy=(float(np2[0]), float(np2[1])),
-                    thickness_m=w2.thickness_m,
-                    thickness_source=w2.thickness_source,
-                    z_bottom_m=w2.z_bottom_m,
-                    z_top_m=w2.z_top_m,
-                    is_external=w2.is_external,
-                    left_face_offset_m=w2.left_face_offset_m,
-                    right_face_offset_m=w2.right_face_offset_m,
-                    arc_center_xy=w2.arc_center_xy,
-                    arc_radius_m=w2.arc_radius_m,
-                    arc_ccw=w2.arc_ccw,
-                    source_face_ids=w2.source_face_ids,
-                    tile_support_frac=w2.tile_support_frac,
-                    fit_rmse_m=w2.fit_rmse_m,
-                    mean_entropy=w2.mean_entropy,
+        if best_shift is not None and float(np.hypot(best_shift[0], best_shift[1])) > 1e-6:
+            shifts[idx] = best_shift
+            moved_any = True
+
+    if not moved_any:
+        return graph_l2
+
+    # Translate matched walls and re-intersect shared endpoints so corners stay watertight.
+    new_pts: list[list[np.ndarray]] = [
+        [
+            np.array(w.p1_xy, dtype=np.float64) + shifts[i],
+            np.array(w.p2_xy, dtype=np.float64) + shifts[i],
+        ]
+        for i, w in enumerate(orig_walls)
+    ]
+    endpoint_moves: list[tuple[np.ndarray, np.ndarray]] = []
+    max_corner_move = max_offset_m + join_tol_m + 0.05
+
+    for i, wi in enumerate(orig_walls):
+        if wi.arc_radius_m is not None:
+            continue
+        for ei in (0, 1):
+            pi_orig = np.array(wi.p1_xy if ei == 0 else wi.p2_xy, dtype=np.float64)
+            for j in range(i + 1, len(orig_walls)):
+                wj = orig_walls[j]
+                if wj.arc_radius_m is not None:
+                    continue
+                if np.allclose(shifts[i], 0.0) and np.allclose(shifts[j], 0.0):
+                    continue
+                for ej in (0, 1):
+                    pj_orig = np.array(wj.p1_xy if ej == 0 else wj.p2_xy, dtype=np.float64)
+                    if float(np.hypot(*(pi_orig - pj_orig))) > join_tol_m:
+                        continue
+                    a0, a1 = new_pts[i][0], new_pts[i][1]
+                    b0, b1 = new_pts[j][0], new_pts[j][1]
+                    da = a1 - a0
+                    db = b1 - b0
+                    denom = float(da[0] * db[1] - da[1] * db[0])
+                    if abs(denom) > 1e-6:
+                        diff = b0 - a0
+                        t_a = float(diff[0] * db[1] - diff[1] * db[0]) / denom
+                        corner = a0 + t_a * da
+                        if float(np.hypot(*(corner - pi_orig))) <= max_corner_move:
+                            new_pts[i][ei] = corner
+                            new_pts[j][ej] = corner
+                            endpoint_moves.append((pi_orig, corner))
+                    else:
+                        mid_c = 0.5 * (new_pts[i][ei] + new_pts[j][ej])
+                        new_pts[i][ei] = mid_c
+                        new_pts[j][ej] = mid_c
+                        endpoint_moves.append((pi_orig, mid_c))
+
+    aligned_walls: list[WallSegment] = []
+    for i, w2 in enumerate(orig_walls):
+        if w2.arc_radius_m is not None:
+            aligned_walls.append(w2)
+            continue
+        np1, np2 = new_pts[i][0], new_pts[i][1]
+        if float(np.hypot(*(np2 - np1))) < 1e-4:
+            aligned_walls.append(w2)
+            continue
+        aligned_walls.append(
+            WallSegment(
+                wall_id=w2.wall_id,
+                p1_xy=(float(np1[0]), float(np1[1])),
+                p2_xy=(float(np2[0]), float(np2[1])),
+                thickness_m=w2.thickness_m,
+                thickness_source=w2.thickness_source,
+                z_bottom_m=w2.z_bottom_m,
+                z_top_m=w2.z_top_m,
+                is_external=w2.is_external,
+                left_face_offset_m=w2.left_face_offset_m,
+                right_face_offset_m=w2.right_face_offset_m,
+                arc_center_xy=w2.arc_center_xy,
+                arc_radius_m=w2.arc_radius_m,
+                arc_ccw=w2.arc_ccw,
+                source_face_ids=w2.source_face_ids,
+                tile_support_frac=w2.tile_support_frac,
+                fit_rmse_m=w2.fit_rmse_m,
+                mean_entropy=w2.mean_entropy,
+            )
+        )
+
+    def _remap_ring(ring: np.ndarray) -> np.ndarray:
+        out = ring.copy()
+        for k in range(len(out)):
+            pt = out[k]
+            best_d = join_tol_m
+            best_new: np.ndarray | None = None
+            for old_p, new_p in endpoint_moves:
+                d = float(np.hypot(*(pt - old_p)))
+                if d <= best_d:
+                    best_d = d
+                    best_new = new_p
+            if best_new is not None:
+                out[k] = best_new
+        return out
+
+    rebuilt_rooms: list[RoomPolygon] = []
+    for room in graph_l2.rooms:
+        new_ext = _remap_ring(room.exterior_xy)
+        new_holes = tuple(_remap_ring(h) for h in room.holes_xy)
+        area = abs(_polygon_signed_area(new_ext)) - sum(
+            abs(_polygon_signed_area(h)) for h in new_holes
+        )
+        perim = float(
+            np.sum(
+                np.hypot(
+                    np.diff(new_ext[:, 0], append=new_ext[0, 0]),
+                    np.diff(new_ext[:, 1], append=new_ext[0, 1]),
                 )
             )
-        else:
-            aligned_walls.append(w2)
+        )
+        rebuilt_rooms.append(
+            RoomPolygon(
+                room_id=room.room_id,
+                name=room.name,
+                exterior_xy=new_ext,
+                holes_xy=new_holes,
+                area_m2=max(area, 1e-4),
+                perimeter_m=perim,
+                z_floor_m=room.z_floor_m,
+                z_ceil_m=room.z_ceil_m,
+                bounding_wall_ids=room.bounding_wall_ids,
+                seeded_by_cameras=room.seeded_by_cameras,
+                camera_count=room.camera_count,
+                mean_room_prob=room.mean_room_prob,
+                net_area_m2=None,
+            )
+        )
 
-    junctions = _classify_wall_junctions(aligned_walls)
+    junctions = _classify_wall_junctions(aligned_walls, join_tol_m=join_tol_m)
     return WallTopologyGraph(
         schema_version=graph_l2.schema_version,
         level_id=graph_l2.level_id,
@@ -2456,7 +2692,7 @@ def align_duplex_perimeter_walls(
         walls=tuple(aligned_walls),
         junctions=junctions,
         openings=graph_l2.openings,
-        rooms=graph_l2.rooms,
+        rooms=tuple(rebuilt_rooms),
         face_candidates=graph_l2.face_candidates,
         milp_status=graph_l2.milp_status,
         milp_mip_gap=graph_l2.milp_mip_gap,
@@ -2464,4 +2700,6 @@ def align_duplex_perimeter_walls(
         milp_solve_s=graph_l2.milp_solve_s,
         median_wall_rmse_m=graph_l2.median_wall_rmse_m,
         warnings=graph_l2.warnings,
+        z_floor_median_m=graph_l2.z_floor_median_m,
+        z_ceil_median_m=graph_l2.z_ceil_median_m,
     )

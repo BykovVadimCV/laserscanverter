@@ -848,6 +848,12 @@ def isolate_levels(
                 z_ceil_grid[clamp_mask],
                 next_floor_z[clamp_mask] - cfg.upper_floor_ceil_clearance_m,
             )
+        if z_next_base is not None:
+            unobs_clamp = active_fp & (~z_ceil_obs) & np.isfinite(z_ceil_grid)
+            z_ceil_grid[unobs_clamp] = np.minimum(
+                z_ceil_grid[unobs_clamp],
+                np.float32(z_next_base - cfg.upper_floor_ceil_clearance_m),
+            )
 
         valid_fl = z_floor_grid[np.isfinite(z_floor_grid)]
         valid_cl = z_ceil_grid[np.isfinite(z_ceil_grid)]

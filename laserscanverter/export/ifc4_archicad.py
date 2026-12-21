@@ -13,6 +13,8 @@ from laserscanverter.contracts import (
     RoomPolygon,
     WallSegment,
     WallTopologyGraph,
+    wall_is_inferred_connector,
+    wall_needs_review,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -91,6 +93,145 @@ def _orient_ring(ring_xy: np.ndarray, *, ccw: bool) -> np.ndarray:
     if not ccw and area > 0.0:
         return pts[::-1].copy()
     return pts.copy()
+
+
+def _inset_ring_by_walls(
+    ring_xy: np.ndarray,
+    walls: tuple[WallSegment, ...],
+    *,
+    is_hole: bool = False,
+    match_tol_m: float = 0.05,
+) -> np.ndarray | None:
+    """Offset a simple CCW exterior (or CW hole) ring inward by half-thickness of matching walls."""
+    pts = _orient_ring(ring_xy, ccw=not is_hole)
+    n = len(pts)
+    if n < 3 or not walls:
+        return pts
+
+    straight_walls = [w for w in walls if w.arc_radius_m is None]
+    if not straight_walls:
+        return pts
+
+    # Drop near-zero-length consecutive edges before computing normals.
+    clean: list[np.ndarray] = []
+    for k in range(n):
+        p_curr = pts[k]
+        p_next = pts[(k + 1) % n]
+        if float(np.hypot(*(p_next - p_curr))) > 1e-5:
+            clean.append(p_curr)
+    if len(clean) < 3:
+        return None
+    pts = np.asarray(clean, dtype=np.float64)
+    n = len(pts)
+
+    offsets = np.zeros(n, dtype=np.float64)
+    edge_dirs = np.zeros((n, 2), dtype=np.float64)
+    edge_normals = np.zeros((n, 2), dtype=np.float64)
+
+    for k in range(n):
+        a = pts[k]
+        b = pts[(k + 1) % n]
+        d = b - a
+        elen = float(np.hypot(d[0], d[1]))
+        u = d / max(elen, 1e-9)
+        # Left-hand normal points inward for CCW exterior and outward for CW hole.
+        inward_n = np.array([-u[1], u[0]], dtype=np.float64)
+        edge_dirs[k] = u
+        edge_normals[k] = inward_n
+
+        best_thick = 0.0
+        best_ov = 0.0
+        for w in straight_walls:
+            w0 = np.array(w.p1_xy, dtype=np.float64)
+            w1 = np.array(w.p2_xy, dtype=np.float64)
+            wd = w1 - w0
+            wl = float(np.hypot(wd[0], wd[1]))
+            if wl < 1e-4:
+                continue
+            wu = wd / wl
+            if abs(float(np.dot(wu, u))) < 0.995:
+                continue
+            wn = np.array([-wu[1], wu[0]], dtype=np.float64)
+            if (
+                abs(float(np.dot(a - w0, wn))) <= match_tol_m
+                and abs(float(np.dot(b - w0, wn))) <= match_tol_m
+            ):
+                t0 = float(np.dot(a - w0, wu))
+                t1 = float(np.dot(b - w0, wu))
+                ov = min(wl, max(t0, t1)) - max(0.0, min(t0, t1))
+                if ov > max(0.05, best_ov):
+                    best_ov = ov
+                    best_thick = float(w.thickness_m)
+        if best_thick > 0.0:
+            offsets[k] = 0.5 * best_thick
+
+    if not np.any(offsets > 0.0):
+        return pts
+
+    shifted_pts = np.empty((n, 2), dtype=np.float64)
+    for k in range(n):
+        prev_k = (k - 1) % n
+        p_prev = pts[prev_k] + offsets[prev_k] * edge_normals[prev_k]
+        d_prev = edge_dirs[prev_k]
+        p_curr = pts[k] + offsets[k] * edge_normals[k]
+        d_curr = edge_dirs[k]
+        denom = float(d_prev[0] * d_curr[1] - d_prev[1] * d_curr[0])
+        if abs(denom) > 1e-6:
+            diff = p_curr - p_prev
+            t = float(diff[0] * d_curr[1] - diff[1] * d_curr[0]) / denom
+            cand = p_prev + t * d_prev
+            # Guard against extreme miter spikes at near-parallel corners.
+            if float(np.hypot(*(cand - pts[k]))) > max(offsets[prev_k], offsets[k]) * 4.0 + 0.25:
+                return None
+            shifted_pts[k] = cand
+        else:
+            shifted_pts[k] = pts[k] + 0.5 * (
+                offsets[prev_k] * edge_normals[prev_k] + offsets[k] * edge_normals[k]
+            )
+
+    # Reject inverted edges (niche narrower than combined wall half-thicknesses).
+    for k in range(n):
+        new_d = shifted_pts[(k + 1) % n] - shifted_pts[k]
+        if float(np.dot(new_d, edge_dirs[k])) <= 1e-4:
+            return None
+
+    new_area = _signed_area_2d(shifted_pts)
+    if (not is_hole and new_area <= 1e-4) or (is_hole and new_area >= -1e-4):
+        return None
+    return shifted_pts
+
+
+def compute_clear_room_geometry(
+    room: RoomPolygon,
+    walls: tuple[WallSegment, ...],
+) -> tuple[np.ndarray, tuple[np.ndarray, ...], float, float]:
+    """Compute wall-face-clipped clear interior polygon and (net_area_m2, net_perimeter_m)."""
+    ext_ccw = _orient_ring(room.exterior_xy, ccw=True)
+    holes_cw = tuple(_orient_ring(h, ccw=False) for h in room.holes_xy)
+    gross_area = abs(_signed_area_2d(ext_ccw)) - sum(abs(_signed_area_2d(h)) for h in holes_cw)
+
+    clear_ext = _inset_ring_by_walls(ext_ccw, walls, is_hole=False)
+    if clear_ext is None:
+        return ext_ccw, holes_cw, float(room.area_m2), float(room.perimeter_m)
+
+    clear_holes: list[np.ndarray] = []
+    for h in holes_cw:
+        ch = _inset_ring_by_walls(h, walls, is_hole=True)
+        clear_holes.append(ch if ch is not None else h)
+
+    net_area = abs(_signed_area_2d(clear_ext)) - sum(abs(_signed_area_2d(h)) for h in clear_holes)
+    if net_area <= 1e-4 or net_area > gross_area + 1e-4:
+        return ext_ccw, holes_cw, float(room.area_m2), float(room.perimeter_m)
+
+    net_perim = float(
+        np.sum(
+            np.hypot(
+                np.diff(clear_ext[:, 0], append=clear_ext[0, 0]),
+                np.diff(clear_ext[:, 1], append=clear_ext[0, 1]),
+            )
+        )
+    )
+    return clear_ext, tuple(clear_holes), float(net_area), net_perim
 
 
 def _create_closed_polyline_2d(ifc_file: Any, ring_xy: np.ndarray) -> Any:
@@ -342,6 +483,8 @@ def _story_elevation(graph: WallTopologyGraph) -> float:
         return float(zs[order[min(idx, len(order) - 1)]])
     if graph.walls:
         return float(np.median([wall.z_bottom_m for wall in graph.walls]))
+    if graph.z_floor_median_m is not None:
+        return float(graph.z_floor_median_m)
     return 0.0
 
 
@@ -481,12 +624,7 @@ def _attach_wall_qa_pset(
 ) -> None:
     pset_qa = api["pset"].add_pset(ifc_file, product=wall_el, name="Pset_LaserScanverterQA")
     rmse_mm = float(round(wall.fit_rmse_m * 1000.0, 3))
-    needs_review = bool(
-        wall.thickness_source == "prior_default"
-        or rmse_mm > 15.0
-        or wall.tile_support_frac < 0.50
-        or wall.mean_entropy >= 0.45
-    )
+    needs_review = wall_needs_review(wall)
     api["pset"].edit_pset(
         ifc_file,
         pset=pset_qa,
@@ -498,6 +636,7 @@ def _attach_wall_qa_pset(
             "MeanEntropy": float(round(wall.mean_entropy, 4)),
             "IsExternal": bool(wall.is_external),
             "IsCurved": bool(wall.arc_radius_m is not None),
+            "IsInferredConnector": wall_is_inferred_connector(wall),
             "NeedsReview": needs_review,
         },
     )
@@ -1201,13 +1340,12 @@ def export_ifc4_archicad(
                 product=space_el,
                 matrix=_placement_matrix((0.0, 0.0, room.z_floor_m), 0.0),
             )
-            ext_ccw = _orient_ring(room.exterior_xy, ccw=True)
-            outer_curve = _create_closed_polyline_2d(ifc_file, ext_ccw)
-            if room.holes_xy:
-                inner_curves = [
-                    _create_closed_polyline_2d(ifc_file, _orient_ring(hole, ccw=False))
-                    for hole in room.holes_xy
-                ]
+            clear_ext, clear_holes, net_area_m2, net_perim_m = compute_clear_room_geometry(
+                room, graph.walls
+            )
+            outer_curve = _create_closed_polyline_2d(ifc_file, clear_ext)
+            if clear_holes:
+                inner_curves = [_create_closed_polyline_2d(ifc_file, hole) for hole in clear_holes]
                 space_profile = ifc_file.create_entity(
                     "IfcArbitraryProfileDefWithVoids",
                     ProfileType="AREA",
@@ -1250,8 +1388,9 @@ def export_ifc4_archicad(
                 qto=qto,
                 properties={
                     "GrossFloorArea": float(room.area_m2),
-                    "NetFloorArea": float(room.area_m2),
+                    "NetFloorArea": float(net_area_m2),
                     "GrossPerimeter": float(room.perimeter_m),
+                    "NetPerimeter": float(net_perim_m),
                     "FinishCeilingHeight": float(space_h),
                 },
             )

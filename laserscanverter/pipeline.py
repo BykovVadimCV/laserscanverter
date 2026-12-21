@@ -3,8 +3,10 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import gc
+import hashlib
 import json
 import logging
+import subprocess
 import sys
 import time
 import tracemalloc
@@ -177,19 +179,65 @@ def _build_other_level_overlap_mask(
     return overlap
 
 
-def _save_debug_topology(graph: WallTopologyGraph, out_path: Path) -> None:
-    payload = {
+def _file_fingerprint(path: Path, sample_bytes: int = 4 * 1024 * 1024) -> dict[str, Any]:
+    size = int(path.stat().st_size) if path.is_file() else 0
+    h = hashlib.sha256()
+    if path.is_file():
+        with path.open("rb") as fh:
+            h.update(fh.read(sample_bytes))
+    return {"path": str(path), "size_bytes": size, "sha256_head": h.hexdigest()[:16]}
+
+
+def _collect_provenance(config: PipelineConfig) -> dict[str, Any]:
+    git_rev: str | None = None
+    try:
+        git_rev = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        git_rev = None
+    return {
+        "git_commit": git_rev,
+        "e57": _file_fingerprint(config.e57_path),
+        "checkpoint": _file_fingerprint(config.checkpoint_path),
+        "config": {
+            "chunk_size": int(config.chunk_size),
+            "verify_crc": str(config.verify_crc),
+            "device": str(config.device),
+            "enable_pano_sidecar": bool(config.enable_pano_sidecar),
+            "tau_edge": float(config.tau_edge),
+        },
+    }
+
+
+def _save_debug_topology(
+    graph: WallTopologyGraph,
+    out_path: Path,
+    *,
+    edge_decisions: list[dict[str, Any]] | None = None,
+    rejected_openings: list[dict[str, Any]] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
         "schema_version": graph.schema_version,
         "level_id": graph.level_id,
         "label": graph.label,
         "local_origin_shift": list(graph.local_origin_shift),
+        "z_floor_median_m": graph.z_floor_median_m,
+        "z_ceil_median_m": graph.z_ceil_median_m,
+        "face_candidate_count": len(graph.face_candidates),
         "wall_count": len(graph.walls),
         "junction_count": len(graph.junctions),
         "opening_count": len(graph.openings),
         "room_count": len(graph.rooms),
         "milp_status": graph.milp_status,
         "milp_mip_gap": graph.milp_mip_gap,
+        "milp_cell_count": graph.milp_cell_count,
+        "milp_solve_s": graph.milp_solve_s,
         "median_wall_rmse_m": graph.median_wall_rmse_m,
+        "warnings": list(graph.warnings),
         "walls": [dataclasses.asdict(wall) for wall in graph.walls],
         "junctions": [dataclasses.asdict(junc) for junc in graph.junctions],
         "openings": [dataclasses.asdict(op) for op in graph.openings],
@@ -198,15 +246,22 @@ def _save_debug_topology(graph: WallTopologyGraph, out_path: Path) -> None:
                 "room_id": room.room_id,
                 "name": room.name,
                 "area_m2": room.area_m2,
+                "net_area_m2": room.net_area_m2,
                 "perimeter_m": room.perimeter_m,
                 "z_floor_m": room.z_floor_m,
                 "z_ceil_m": room.z_ceil_m,
                 "bounding_wall_ids": list(room.bounding_wall_ids),
                 "seeded_by_cameras": room.seeded_by_cameras,
+                "exterior_xy": np.round(room.exterior_xy, 4).tolist(),
+                "holes_xy": [np.round(h, 4).tolist() for h in room.holes_xy],
             }
             for room in graph.rooms
         ],
     }
+    if edge_decisions is not None:
+        payload["edge_decisions"] = edge_decisions
+    if rejected_openings is not None:
+        payload["rejected_openings"] = rejected_openings
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -367,10 +422,14 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
 
             # Tier 4: HYSAC + MILP + Streaming Opening Extraction
             raw_graphs: list[WallTopologyGraph] = []
+            edge_decisions_by_lvl: list[list[dict[str, object]] | None] = []
             for lvl_idx, (env, bundle) in enumerate(zip(envelopes, bev_bundles, strict=True)):
                 faces = extract_hysac_wall_faces(voxel_field, bundle, env)
                 arcs = fit_curved_bay_arcs(voxel_field, bundle, env, faces)
                 edge_diag: list[tuple[tuple[float, float], tuple[float, float], float]] | None = (
+                    [] if config.debug_dir is not None else None
+                )
+                edge_dec: list[dict[str, object]] | None = (
                     [] if config.debug_dir is not None else None
                 )
                 graph = solve_cellplan_milp(
@@ -381,6 +440,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     voxel_field=voxel_field,
                     config=CellPlanConfig(tau_edge=config.tau_edge),
                     edge_diagnostics=edge_diag,
+                    edge_decisions_out=edge_dec,
                 )
                 if config.debug_dir is not None and edge_diag is not None:
                     render_diagnostic_overlay(
@@ -391,6 +451,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                         config.debug_dir / f"diagnostic_overlay_{env.label}.png",
                     )
                 raw_graphs.append(graph)
+                edge_decisions_by_lvl.append(edge_dec)
             del density_maps
 
             # Duplex perimeter alignment when >= 2 levels exist
@@ -419,14 +480,21 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     del chunk
 
             final_graphs: list[WallTopologyGraph] = []
-            for graph, profiler, bundle in zip(raw_graphs, profilers, bev_bundles, strict=True):
-                openings = extract_wall_openings(profiler, bundle)
+            for graph, profiler, bundle, edge_dec in zip(
+                raw_graphs, profilers, bev_bundles, edge_decisions_by_lvl, strict=True
+            ):
+                rej_ops: list[dict[str, object]] | None = (
+                    [] if config.debug_dir is not None else None
+                )
+                openings = extract_wall_openings(profiler, bundle, rejected_out=rej_ops)
                 final_graph = dataclasses.replace(graph, openings=openings)
                 final_graphs.append(final_graph)
                 if config.debug_dir is not None:
                     _save_debug_topology(
                         final_graph,
                         config.debug_dir / f"level_{final_graph.level_id}_topology.json",
+                        edge_decisions=edge_dec,
+                        rejected_openings=rej_ops,
                     )
 
             stair_voids_by_level = _extract_stairwell_voids(bev_bundles)
@@ -470,6 +538,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             peak_process_rss_mb=peak_rss_mb,
             peak_gpu_vram_mb=peak_vram_mb,
             stage_python_alloc_mb=tuple(stage_peaks),
+            provenance=_collect_provenance(config),
         )
         return artifact
     finally:

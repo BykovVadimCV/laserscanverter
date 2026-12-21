@@ -757,6 +757,7 @@ class RoomPolygon:
     seeded_by_cameras: bool
     camera_count: int
     mean_room_prob: float
+    net_area_m2: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -775,6 +776,23 @@ class RoomPolygon:
                     f"RoomPolygon {self.room_id} hole must be (M>=3, 2), got {hole.shape}"
                 )
             hole.flags.writeable = False
+
+
+def wall_is_inferred_connector(wall: WallSegment) -> bool:
+    """Return True when a straight WallSegment has no supporting HYSAC source face."""
+    return (wall.arc_radius_m is None) and (len(wall.source_face_ids) == 0)
+
+
+def wall_needs_review(wall: WallSegment) -> bool:
+    """Canonical wall QA review predicate shared by IFC4 Pset_LaserScanverterQA and QA reports."""
+    rmse_mm = float(round(wall.fit_rmse_m * 1000.0, 3))
+    return bool(
+        wall.thickness_source == "prior_default"
+        or rmse_mm > 15.0
+        or wall.tile_support_frac < 0.50
+        or wall.mean_entropy >= 0.45
+        or wall_is_inferred_connector(wall)
+    )
 
 
 @dataclass(frozen=True)
@@ -796,6 +814,8 @@ class WallTopologyGraph:
     milp_solve_s: float
     median_wall_rmse_m: float
     warnings: tuple[str, ...]
+    z_floor_median_m: float | None = None
+    z_ceil_median_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -827,6 +847,8 @@ class IFCValidationResult:
     max_wall_axis_err_m: float = 0.0
     max_space_area_rel_err: float = 0.0
     geometry_errors: tuple[str, ...] = ()
+    reconstruction_complete: bool = True
+    reconstruction_issues: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         counts = (

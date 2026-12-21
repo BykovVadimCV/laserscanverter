@@ -516,3 +516,158 @@ def test_t5_u5_duplex_stepped_slabs_stairwell_void_and_rotated_courtyard(tmp_pat
     summary = json.loads(Path(artifact.qa_json_path).read_text(encoding="utf-8"))
     assert summary["peak_python_alloc_mb"] == 88.5
     assert summary["peak_process_rss_mb"] == 210.0
+
+
+def _make_graph(
+    level_id: int,
+    label: str,
+    walls: tuple[WallSegment, ...],
+    junctions: tuple[WallJunction, ...],
+    openings: tuple[OpeningElement, ...],
+    rooms: tuple[RoomPolygon, ...],
+) -> WallTopologyGraph:
+    return WallTopologyGraph(
+        schema_version="1.0",
+        level_id=level_id,
+        label=label,
+        local_origin_shift=(0.0, 0.0, 0.0),
+        walls=walls,
+        junctions=junctions,
+        openings=openings,
+        rooms=rooms,
+        face_candidates=(),
+        milp_status=0,
+        milp_mip_gap=0.0,
+        milp_cell_count=max(len(rooms), 1),
+        milp_solve_s=0.01,
+        median_wall_rmse_m=0.004,
+        warnings=(),
+    )
+
+
+def test_t5_u6_completeness_empty_storey_elevation_and_clear_net_area(tmp_path: Path) -> None:
+    """Verify clear NetFloorArea (24.00 m2), unified NeedsReview parity, and completeness flags."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.util.element as util_el
+
+    # 6.00 x 4.00 m clear room enclosed by 0.35 m walls -> 6.35 x 4.35 m centerline (27.6225 m2)
+    t_wall = 0.35
+    walls = (
+        _make_wall(0, (0.0, 0.0), (6.35, 0.0), thickness_m=t_wall),
+        _make_wall(1, (6.35, 0.0), (6.35, 4.35), thickness_m=t_wall),
+        _make_wall(2, (6.35, 4.35), (0.0, 4.35), thickness_m=t_wall),
+        # Low tile_support_frac wall (0.30) must be flagged in BOTH IFC and QA_REPORT.md
+        WallSegment(
+            wall_id=3,
+            p1_xy=(0.0, 4.35),
+            p2_xy=(0.0, 0.0),
+            thickness_m=t_wall,
+            thickness_source="twin_face_measured",
+            z_bottom_m=0.0,
+            z_top_m=2.8,
+            is_external=True,
+            left_face_offset_m=-0.5 * t_wall,
+            right_face_offset_m=0.5 * t_wall,
+            arc_center_xy=None,
+            arc_radius_m=None,
+            arc_ccw=None,
+            source_face_ids=(3,),
+            tile_support_frac=0.30,
+            fit_rmse_m=0.004,
+            mean_entropy=0.10,
+        ),
+    )
+    room = _make_room(
+        0,
+        "Room_01",
+        [(0.0, 0.0), (6.35, 0.0), (6.35, 4.35), (0.0, 4.35)],
+        wall_ids=(0, 1, 2, 3),
+    )
+    g1 = _make_graph(0, "L1", walls, (), (), (room,))
+    # Empty L2 storey with z_floor_median_m = 2.701 m and EMPTY_ARRANGEMENT warning
+    g2 = WallTopologyGraph(
+        schema_version="1.0",
+        level_id=1,
+        label="L2",
+        local_origin_shift=(0.0, 0.0, 0.0),
+        walls=(),
+        junctions=(),
+        openings=(),
+        rooms=(),
+        face_candidates=(),
+        milp_status=0,
+        milp_mip_gap=0.0,
+        milp_cell_count=0,
+        milp_solve_s=0.0,
+        median_wall_rmse_m=0.0,
+        warnings=("EMPTY_ARRANGEMENT",),
+        z_floor_median_m=2.701,
+        z_ceil_median_m=5.50,
+    )
+    manifest = _make_manifest()
+    ifc_path = export_ifc4_archicad((g1, g2), manifest, tmp_path / "t5_u6.ifc")
+    audit = audit_ifc_export(ifc_path, (g1, g2), manifest)
+
+    assert audit.schema_valid
+    assert audit.geometry_roundtrip_valid, f"Geometry errors: {audit.geometry_errors}"
+    assert not audit.reconstruction_complete
+    assert any("EMPTY_ARRANGEMENT" in msg for msg in audit.reconstruction_issues)
+
+    model = ifcopenshell.open(str(ifc_path))
+    storeys = {s.Name: s.Elevation for s in model.by_type("IfcBuildingStorey")}
+    assert abs(storeys["L2"] - 2.701) < 1e-4
+
+    spaces = model.by_type("IfcSpace")
+    assert len(spaces) == 1
+    qto = util_el.get_pset(spaces[0], "Qto_SpaceBaseQuantities")
+    assert abs(float(qto["GrossFloorArea"]) - 27.6225) < 1e-3
+    assert abs(float(qto["NetFloorArea"]) - 24.0000) < 1e-3
+
+    # Verify IFC NeedsReview count matches QA_REPORT.md Wall QA Flags table
+    ifc_flagged = sum(
+        1
+        for w_el in model.by_type("IfcWall")
+        if bool((util_el.get_pset(w_el, "Pset_LaserScanverterQA") or {}).get("NeedsReview"))
+    )
+    assert ifc_flagged == 1
+    art = write_qa_report(
+        (g1, g2),
+        audit,
+        ifc_path,
+        tmp_path / "qa",
+        elapsed_total_s=0.5,
+        peak_host_ram_mb=10.0,
+    )
+    summary = json.loads(Path(art.qa_json_path).read_text(encoding="utf-8"))
+    assert summary["walls"]["needs_review_count"] == ifc_flagged
+    assert summary["validation"]["reconstruction_complete"] is False
+    md = Path(art.qa_markdown_path).read_text(encoding="utf-8")
+    assert "| L1 | 3 | twin_face_measured | False |" in md
+
+
+def test_t5_u7_duplex_alignment_overlap_and_corner_retrim() -> None:
+    """Distant parallel L1 wall moves nothing; overlapping wall re-trims corners and rooms."""
+    from laserscanverter.geometry.cellplan_milp import align_duplex_perimeter_walls
+
+    # L1 wall 80 m away along X (no longitudinal overlap) must NOT pull L2 wall
+    w1_far = _make_wall(0, (80.0, 0.05), (86.0, 0.05))
+    g1_far = _make_graph(0, "L1", (w1_far,), (), (), ())
+    l2_walls = (
+        _make_wall(0, (0.0, 0.0), (5.0, 0.0)),
+        _make_wall(1, (5.0, 0.0), (5.0, 4.0)),
+        _make_wall(2, (5.0, 4.0), (0.0, 4.0)),
+        _make_wall(3, (0.0, 4.0), (0.0, 0.0)),
+    )
+    l2_room = _make_room(0, "R1", [(0.0, 0.0), (5.0, 0.0), (5.0, 4.0), (0.0, 4.0)])
+    g2 = _make_graph(1, "L2", l2_walls, (), (), (l2_room,))
+    unchanged = align_duplex_perimeter_walls(g1_far, g2)
+    assert unchanged.walls[0].p1_xy == (0.0, 0.0)
+
+    # Overlapping L1 wall shifted +0.05 m in Y must shift w0 AND re-trim w1/w3 corners + room
+    w1_near = _make_wall(0, (0.0, 0.05), (5.0, 0.05))
+    g1_near = _make_graph(0, "L1", (w1_near,), (), (), ())
+    aligned = align_duplex_perimeter_walls(g1_near, g2)
+    assert abs(aligned.walls[0].p1_xy[1] - 0.05) < 1e-6
+    assert abs(aligned.walls[1].p1_xy[1] - 0.05) < 1e-6
+    assert abs(aligned.walls[3].p2_xy[1] - 0.05) < 1e-6
+    assert abs(aligned.rooms[0].area_m2 - (5.0 * 3.95)) < 1e-3

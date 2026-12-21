@@ -870,6 +870,8 @@ class StreamingVoxelCore:
                     sid_indices = np.flatnonzero(sid_mask)
                     normals[sid_indices[flip_sub]] *= -1.0
                 oriented_mask[sid_mask] = True
+            if np.any(oriented_mask):
+                normal_source = NormalSource.PCA_BILATERAL_RAY_ORIENTED
 
         is_planar = (
             (planarity >= self.config.planar_p_min)

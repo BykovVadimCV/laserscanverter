@@ -17,6 +17,8 @@ from laserscanverter.contracts import (
     WallFaceCandidate,
     WallSegment,
     WallTopologyGraph,
+    wall_is_inferred_connector,
+    wall_needs_review,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -288,6 +290,8 @@ def _run_roundtrip_geometry_audit(
     max_wall_err = 0.0
     max_space_rel_err = 0.0
 
+    from laserscanverter.export.ifc4_archicad import compute_clear_room_geometry
+
     # Map walls by (storey_name, wall_id) and by entity id for junction checks
     wall_by_key: dict[tuple[str, int], WallSegment] = {}
     room_by_key: dict[tuple[str, str], list[float]] = {}
@@ -297,7 +301,8 @@ def _run_roundtrip_geometry_audit(
             wall_by_key[(storey_label, wall.wall_id)] = wall
         for room in graph.rooms:
             room_name = room.name or f"Room_{graph.level_id}_{room.room_id}"
-            room_by_key.setdefault((storey_label, room_name), []).append(float(room.area_m2))
+            _, _, net_area_m2, _ = compute_clear_room_geometry(room, graph.walls)
+            room_by_key.setdefault((storey_label, room_name), []).append(float(net_area_m2))
 
     axis_world_by_ifc_id: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
@@ -524,6 +529,19 @@ def audit_ifc_export(
     window_expected = sum(1 for g in graphs for op in g.openings if op.kind == "window")
     space_expected = sum(len(g.rooms) for g in graphs)
 
+    recon_issues: list[str] = []
+    for g in graphs:
+        lbl = g.label or f"L{g.level_id + 1}"
+        if "EMPTY_ARRANGEMENT" in g.warnings:
+            recon_issues.append(f"{lbl}: EMPTY_ARRANGEMENT (no closed DCEL cells formed)")
+        if "INCOMPLETE_ROOM_CLOSURE" in g.warnings:
+            recon_issues.append(f"{lbl}: INCOMPLETE_ROOM_CLOSURE (partial open-bay walls retained)")
+        if len(g.walls) == 0:
+            recon_issues.append(f"{lbl}: 0 walls reconstructed")
+        if len(g.rooms) == 0:
+            recon_issues.append(f"{lbl}: 0 rooms reconstructed")
+    reconstruction_complete = len(recon_issues) == 0
+
     return IFCValidationResult(
         schema_valid=schema_valid,
         express_errors=express_errors,
@@ -555,6 +573,8 @@ def audit_ifc_export(
         max_wall_axis_err_m=max_wall_err,
         max_space_area_rel_err=max_space_rel_err,
         geometry_errors=geom_errors,
+        reconstruction_complete=reconstruction_complete,
+        reconstruction_issues=tuple(recon_issues),
     )
 
 
@@ -795,6 +815,7 @@ def write_qa_report(
     peak_process_rss_mb: float = 0.0,
     peak_gpu_vram_mb: float = 0.0,
     stage_python_alloc_mb: tuple[tuple[str, float], ...] = (),
+    provenance: dict[str, Any] | None = None,
 ) -> ParametricBIMArtifact:
     """Write qa_summary.json, QA_REPORT.md, and optional PNG plan overlays."""
     out_root = Path(out_dir)
@@ -813,24 +834,35 @@ def write_qa_report(
     for opening in all_openings:
         opening_source_counts[opening.source] = opening_source_counts.get(opening.source, 0) + 1
 
-    if all_walls:
-        rmse_arr = np.array([wall.fit_rmse_m for wall in all_walls], dtype=np.float64)
-        support_arr = np.array([wall.tile_support_frac for wall in all_walls], dtype=np.float64)
+    measured_walls = [wall for wall in all_walls if not wall_is_inferred_connector(wall)]
+    inferred_connector_count = len(all_walls) - len(measured_walls)
+    if measured_walls:
+        rmse_arr = np.array([wall.fit_rmse_m for wall in measured_walls], dtype=np.float64)
         median_rmse_m = float(np.median(rmse_arr))
         p90_rmse_m = float(np.percentile(rmse_arr, 90.0))
         max_rmse_m = float(np.max(rmse_arr))
-        median_support = float(np.median(support_arr))
-        min_support = float(np.min(support_arr))
     else:
         median_rmse_m = 0.0
         p90_rmse_m = 0.0
         max_rmse_m = 0.0
+
+    if all_walls:
+        support_arr = np.array([wall.tile_support_frac for wall in all_walls], dtype=np.float64)
+        median_support = float(np.median(support_arr))
+        min_support = float(np.min(support_arr))
+    else:
         median_support = 0.0
         min_support = 0.0
 
     prior_default_count = sum(1 for wall in all_walls if wall.thickness_source == "prior_default")
-    high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy > 0.45)
+    high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy >= 0.45)
+    needs_review_count = sum(1 for wall in all_walls if wall_needs_review(wall))
     total_room_area_m2 = float(sum(room.area_m2 for room in all_rooms))
+    total_room_net_area_m2 = float(
+        sum(
+            room.net_area_m2 if room.net_area_m2 is not None else room.area_m2 for room in all_rooms
+        )
+    )
 
     plot_paths: list[str] = []
     if render_plots:
@@ -843,6 +875,7 @@ def write_qa_report(
     summary_payload = {
         "schema_version": "1.0",
         "ifc_path": str(ifc_path),
+        "provenance": provenance or {},
         "elapsed_total_s": round(float(elapsed_total_s), 3),
         "peak_host_ram_mb": round(py_alloc_mb, 2),
         "peak_python_alloc_mb": round(py_alloc_mb, 2),
@@ -852,6 +885,8 @@ def write_qa_report(
         "validation": {
             "schema_valid": validation.schema_valid,
             "express_errors": list(validation.express_errors),
+            "reconstruction_complete": validation.reconstruction_complete,
+            "reconstruction_issues": list(validation.reconstruction_issues),
             "wall_count_expected": validation.wall_count_expected,
             "wall_count_ifc": validation.wall_count_ifc,
             "curved_wall_count_ifc": validation.curved_wall_count_ifc,
@@ -878,6 +913,9 @@ def write_qa_report(
         },
         "walls": {
             "count": len(all_walls),
+            "measured_count": len(measured_walls),
+            "inferred_connector_count": inferred_connector_count,
+            "needs_review_count": needs_review_count,
             "by_thickness_source": thickness_counts,
             "fit_rmse_mm": {
                 "median": round(median_rmse_m * 1000.0, 3),
@@ -897,11 +935,15 @@ def write_qa_report(
         "rooms": {
             "count": len(all_rooms),
             "total_area_m2": round(total_room_area_m2, 3),
+            "total_net_area_m2": round(total_room_net_area_m2, 3),
             "items": [
                 {
                     "room_id": room.room_id,
                     "name": room.name,
                     "area_m2": round(room.area_m2, 3),
+                    "net_area_m2": round(
+                        room.net_area_m2 if room.net_area_m2 is not None else room.area_m2, 3
+                    ),
                     "perimeter_m": round(room.perimeter_m, 3),
                     "z_floor_m": round(room.z_floor_m, 3),
                     "z_ceil_m": round(room.z_ceil_m, 3),
@@ -928,6 +970,8 @@ def write_qa_report(
         "| Check | Value |",
         "| --- | --- |",
         f"| schema_valid | {validation.schema_valid} |",
+        f"| reconstruction_complete | {validation.reconstruction_complete} |",
+        f"| reconstruction_issues | {len(validation.reconstruction_issues)} |",
         f"| brep_fallback_count | {validation.brep_fallback_count} |",
         f"| missing_qa_pset_count | {validation.missing_qa_pset_count} |",
         f"| orphan_filling_count | {validation.orphan_filling_count} |",
@@ -937,6 +981,8 @@ def write_qa_report(
         f"| max_space_area_rel_err | {validation.max_space_area_rel_err:.4f} |",
         f"| walls (ifc / expected) | {validation.wall_count_ifc} / "
         f"{validation.wall_count_expected} |",
+        f"| inferred_connector_walls | {inferred_connector_count} |",
+        f"| needs_review_walls | {needs_review_count} |",
         f"| curved_walls | {validation.curved_wall_count_ifc} |",
         f"| junctions (ifc / expected) | {validation.junction_count_ifc} / "
         f"{validation.junction_count_expected} |",
@@ -951,25 +997,22 @@ def write_qa_report(
         "",
         "## 2. Wall QA Flags",
         "",
-        "| Level | WallID | ThicknessSource | FitRMSE_mm | MeanEntropy | TileSupport |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Level | WallID | ThicknessSource | Inferred | FitRMSE_mm | MeanEntropy | TileSupport |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     flagged_walls = 0
     for graph in graphs:
         for wall in graph.walls:
-            rmse_mm = wall.fit_rmse_m * 1000.0
-            if (
-                wall.thickness_source == "prior_default"
-                or rmse_mm > 15.0
-                or wall.mean_entropy > 0.45
-            ):
+            if wall_needs_review(wall):
+                rmse_mm = wall.fit_rmse_m * 1000.0
                 flagged_walls += 1
                 md_lines.append(
                     f"| {graph.label} | {wall.wall_id} | {wall.thickness_source} | "
-                    f"{rmse_mm:.2f} | {wall.mean_entropy:.3f} | {wall.tile_support_frac:.3f} |"
+                    f"{wall_is_inferred_connector(wall)} | {rmse_mm:.2f} | "
+                    f"{wall.mean_entropy:.3f} | {wall.tile_support_frac:.3f} |"
                 )
     if flagged_walls == 0:
-        md_lines.append("| - | None | - | - | - | - |")
+        md_lines.append("| - | None | - | - | - | - | - |")
 
     md_lines.extend(
         [

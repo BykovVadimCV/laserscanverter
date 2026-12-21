@@ -100,13 +100,13 @@ class HysacConfig:
     reveal_min_depth_m: float = 0.04
     reveal_outer_setback_m: float = 0.06
     arc_unexplained_dist_m: float = 0.035
-    arc_min_length_m: float = 1.0
+    arc_min_length_m: float = 1.5
     arc_min_turn_deg: float = 18.0
     arc_max_turn_deg: float = 270.0
     arc_min_radius_m: float = 2.0
     arc_max_radius_m: float = 30.0
     arc_max_p90_m: float = 0.025
-    arc_min_sagitta_m: float = 0.04
+    arc_min_sagitta_m: float = 0.08
     arc_soft_l1_scale_m: float = 0.015
 
 

@@ -34,6 +34,7 @@ class OpeningConfig:
     void_rel_thresh: float = 0.22
     min_open_width_m: float = 0.45
     min_open_height_m: float = 0.40
+    min_door_height_m: float = 1.70
     min_void_area_m2: float = 0.25
     jamb_recess_min_m: float = 0.020
     fg_dilate_px: int = 2
@@ -461,6 +462,7 @@ def extract_wall_openings(
     panorama_priors: Sequence[PanoramaOpeningPrior] = (),
     *,
     config: OpeningConfig | None = None,
+    rejected_out: list[dict[str, object]] | None = None,
 ) -> tuple[OpeningElement, ...]:
     """Extract millimeter-anchored hosted OpeningElements via two-scale (u, z) profiling."""
     cfg = config if config is not None else profiler.config
@@ -764,6 +766,17 @@ def extract_wall_openings(
             u_start = max(cfg.end_margin_m, float(u_start))
             u_end = min(cw.length_m - cfg.end_margin_m, float(u_end))
             if u_end - u_start < cfg.min_open_width_m:
+                if rejected_out is not None:
+                    rejected_out.append(
+                        {
+                            "host_wall_id": int(cw.wall.wall_id),
+                            "reason": "below_min_open_width",
+                            "u_start_m": round(float(u_start), 3),
+                            "u_end_m": round(float(u_end), 3),
+                            "width_m": round(float(u_end - u_start), 3),
+                            "height_m": round(float(z_head - z_sill), 3),
+                        }
+                    )
                 continue
 
             # Snap sill/head to local z_floor/z_ceil within tolerances.
@@ -781,7 +794,19 @@ def extract_wall_openings(
 
             z_sill = max(cw.wall.z_bottom_m, float(z_sill))
             z_head = min(cw.wall.z_top_m, float(z_head))
-            if z_head - z_sill < cfg.min_open_height_m:
+            open_h = float(z_head - z_sill)
+            if open_h < cfg.min_open_height_m:
+                if rejected_out is not None:
+                    rejected_out.append(
+                        {
+                            "host_wall_id": int(cw.wall.wall_id),
+                            "reason": "below_min_open_height",
+                            "u_start_m": round(float(u_start), 3),
+                            "u_end_m": round(float(u_end), 3),
+                            "width_m": round(float(u_end - u_start), 3),
+                            "height_m": round(open_h, 3),
+                        }
+                    )
                 continue
 
             # Classify opening archetype from geometry + semantic probabilities.
@@ -792,6 +817,17 @@ def extract_wall_openings(
             )
             has_phys_door = (not cw.wall.is_external) and bool(np.any(phys_door_cols[c_slice]))
             if (not has_sem_or_prior) and (not has_phys_door) and touches_floor:
+                if rejected_out is not None:
+                    rejected_out.append(
+                        {
+                            "host_wall_id": int(cw.wall.wall_id),
+                            "reason": "floor_void_without_sem_or_phys_door",
+                            "u_start_m": round(float(u_start), 3),
+                            "u_end_m": round(float(u_end), 3),
+                            "width_m": round(float(u_end - u_start), 3),
+                            "height_m": round(open_h, 3),
+                        }
+                    )
                 continue
 
             mean_pd = float(np.mean(p_door[c_slice]))
@@ -802,6 +838,21 @@ def extract_wall_openings(
             if touches_floor and touches_ceil:
                 kind = "full_opening"
             elif touches_floor:
+                if open_h < cfg.min_door_height_m:
+                    if rejected_out is not None:
+                        rejected_out.append(
+                            {
+                                "host_wall_id": int(cw.wall.wall_id),
+                                "reason": "below_min_door_height",
+                                "u_start_m": round(float(u_start), 3),
+                                "u_end_m": round(float(u_end), 3),
+                                "width_m": round(float(u_end - u_start), 3),
+                                "height_m": round(open_h, 3),
+                                "z_sill_m": round(float(z_sill), 3),
+                                "z_head_m": round(float(z_head), 3),
+                            }
+                        )
+                    continue
                 kind = "full_opening" if (mean_pf > mean_pd + 0.25 and mean_pf > 0.50) else "door"
             else:
                 kind = "window"
