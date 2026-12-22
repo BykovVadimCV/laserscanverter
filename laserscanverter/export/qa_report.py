@@ -290,21 +290,34 @@ def _run_roundtrip_geometry_audit(
     max_wall_err = 0.0
     max_space_rel_err = 0.0
 
+    from laserscanverter.contracts import OpeningElement
     from laserscanverter.export.ifc4_archicad import compute_clear_room_geometry
 
-    # Map walls by (storey_name, wall_id) and by entity id for junction checks
+    # Map expected objects by (storey_name, id/name)
     wall_by_key: dict[tuple[str, int], WallSegment] = {}
+    opening_by_key: dict[tuple[str, int], OpeningElement] = {}
     room_by_key: dict[tuple[str, str], list[float]] = {}
     for graph in graphs:
         storey_label = graph.label or f"L{graph.level_id + 1}"
         for wall in graph.walls:
-            wall_by_key[(storey_label, wall.wall_id)] = wall
+            w_key = (storey_label, int(wall.wall_id))
+            if w_key in wall_by_key:
+                errors.append(f"Expected graph duplicate WallID {wall.wall_id} on {storey_label}")
+            wall_by_key[w_key] = wall
+        for op in graph.openings:
+            o_key = (storey_label, int(op.opening_id))
+            if o_key in opening_by_key:
+                errors.append(
+                    f"Expected graph duplicate OpeningID {op.opening_id} on {storey_label}"
+                )
+            opening_by_key[o_key] = op
         for room in graph.rooms:
             room_name = room.name or f"Room_{graph.level_id}_{room.room_id}"
             _, _, net_area_m2, _ = compute_clear_room_geometry(room, graph.walls)
             room_by_key.setdefault((storey_label, room_name), []).append(float(net_area_m2))
 
     axis_world_by_ifc_id: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    seen_walls: set[tuple[str, int]] = set()
 
     for wall_el in ifc_model.by_type("IfcWall"):
         pset = util_element.get_pset(wall_el, "Pset_LaserScanverterQA") or {}
@@ -316,9 +329,18 @@ def _run_roundtrip_geometry_audit(
             errors.append(f"Wall {wall_el.Name}: missing or unreadable Plan/Axis curve")
             continue
         axis_world_by_ifc_id[wall_el.id()] = axis_pts
-        if wall_id is None or (storey_name, int(wall_id)) not in wall_by_key:
+        if wall_id is None:
+            errors.append(f"Wall {wall_el.Name}: missing WallID in Pset_LaserScanverterQA")
             continue
-        expected = wall_by_key[(storey_name, int(wall_id))]
+        w_key = (storey_name, int(wall_id))
+        if w_key not in wall_by_key:
+            errors.append(f"Unexpected extra IfcWall {wall_el.Name} ({storey_name}, id={wall_id})")
+            continue
+        if w_key in seen_walls:
+            errors.append(f"Duplicate IfcWall {wall_el.Name} ({storey_name}, id={wall_id})")
+            continue
+        seen_walls.add(w_key)
+        expected = wall_by_key[w_key]
         exp_p1, exp_mid, exp_p2 = _expected_wall_endpoints_and_mid(expected)
         got_p1, got_mid, got_p2 = axis_pts
 
@@ -340,19 +362,23 @@ def _run_roundtrip_geometry_audit(
                 f"Wall {wall_el.Name} axis round-trip error {wall_err * 1000.0:.2f} mm > 1.0 mm"
             )
 
+    for missing_w in sorted(set(wall_by_key) - seen_walls):
+        errors.append(f"Missing expected IfcWall on {missing_w[0]} (WallID={missing_w[1]})")
+
     # Verify IfcRelConnectsPathElements ATSTART/ATEND match Tier 4 WallJunction world endpoints
     junction_lookup: dict[tuple[str, int, int], list[tuple[str, str]]] = {}
     for graph in graphs:
         storey_label = graph.label or f"L{graph.level_id + 1}"
         for junc in graph.junctions:
-            junction_lookup.setdefault((storey_label, junc.wall_a_id, junc.wall_b_id), []).append(
-                (junc.end_a, junc.end_b)
-            )
+            junction_lookup.setdefault(
+                (storey_label, int(junc.wall_a_id), int(junc.wall_b_id)), []
+            ).append((junc.end_a, junc.end_b))
 
     for rel in ifc_model.by_type("IfcRelConnectsPathElements"):
         el_a = rel.RelatingElement
         el_b = rel.RelatedElement
         if el_a.id() not in axis_world_by_ifc_id or el_b.id() not in axis_world_by_ifc_id:
+            errors.append("IfcRelConnectsPathElements references wall without valid axis")
             continue
         pset_a = util_element.get_pset(el_a, "Pset_LaserScanverterQA") or {}
         pset_b = util_element.get_pset(el_b, "Pset_LaserScanverterQA") or {}
@@ -360,9 +386,13 @@ def _run_roundtrip_geometry_audit(
         wid_b = pset_b.get("WallID")
         storey_name = str(getattr(util_element.get_container(el_a), "Name", "") or "")
         if wid_a is None or wid_b is None:
+            errors.append("IfcRelConnectsPathElements references wall missing WallID")
             continue
         t4_ends = junction_lookup.get((storey_name, int(wid_a), int(wid_b)))
         if not t4_ends:
+            errors.append(
+                f"Unexpected extra IfcRelConnectsPathElements on {storey_name} ({wid_a}->{wid_b})"
+            )
             continue
         exp_end_a, exp_end_b = t4_ends.pop(0)
         a_start, _, a_end = axis_world_by_ifc_id[el_a.id()]
@@ -388,41 +418,155 @@ def _run_roundtrip_geometry_audit(
                     f"{err_b * 1000.0:.2f} mm > 1.0 mm"
                 )
 
-    # Verify IfcOpeningElement depth > host wall thickness
+    for j_key, rem in sorted(junction_lookup.items()):
+        for _ in rem:
+            errors.append(
+                f"Missing expected IfcRelConnectsPathElements on {j_key[0]} "
+                f"({j_key[1]}->{j_key[2]})"
+            )
+
+    # Verify wall-hosted IfcOpeningElement parity + host, width, sill, head, and overcut depth
+    seen_openings: set[tuple[str, int]] = set()
     for opening_el in ifc_model.by_type("IfcOpeningElement"):
         voids_rels = getattr(opening_el, "VoidsElements", None) or ()
         for rel in voids_rels:
             host = getattr(rel, "RelatingBuildingElement", None)
             if host is None or not host.is_a("IfcWall"):
                 continue
-            pset = util_element.get_pset(host, "Pset_LaserScanverterQA") or {}
-            wall_id = pset.get("WallID")
+            host_pset = util_element.get_pset(host, "Pset_LaserScanverterQA") or {}
+            wall_id = host_pset.get("WallID")
+            op_pset = util_element.get_pset(opening_el, "Pset_LaserScanverterQA") or {}
+            op_id = op_pset.get("OpeningID")
+            pset_host_id = op_pset.get("HostWallID")
             container = util_element.get_container(host)
             storey_name = str(getattr(container, "Name", "") or "")
-            if wall_id is None or (storey_name, int(wall_id)) not in wall_by_key:
+            if op_id is None:
+                errors.append(f"Opening {opening_el.Name}: missing OpeningID in QA pset")
                 continue
-            wall_seg = wall_by_key[(storey_name, int(wall_id))]
+            o_key = (storey_name, int(op_id))
+            if o_key not in opening_by_key:
+                errors.append(
+                    f"Unexpected extra IfcOpeningElement {opening_el.Name} "
+                    f"({storey_name}, OpeningID={op_id})"
+                )
+                continue
+            if o_key in seen_openings:
+                errors.append(
+                    f"Duplicate IfcOpeningElement {opening_el.Name} "
+                    f"({storey_name}, OpeningID={op_id})"
+                )
+                continue
+            seen_openings.add(o_key)
+            exp_op = opening_by_key[o_key]
+            if wall_id is None or int(wall_id) != int(exp_op.host_wall_id):
+                errors.append(
+                    f"Opening {opening_el.Name}: host WallID {wall_id} != expected "
+                    f"{exp_op.host_wall_id}"
+                )
+                continue
+            if pset_host_id is not None and int(pset_host_id) != int(exp_op.host_wall_id):
+                errors.append(
+                    f"Opening {opening_el.Name}: QA HostWallID {pset_host_id} != expected "
+                    f"{exp_op.host_wall_id}"
+                )
+            wall_seg = wall_by_key.get((storey_name, int(wall_id)))
             rep = getattr(opening_el, "Representation", None)
             if rep is None or not rep.Representations:
                 errors.append(f"Opening {opening_el.Name}: missing Body representation")
                 continue
             solid = rep.Representations[0].Items[0]
             pts = [pt.Coordinates for pt in solid.SweptArea.OuterCurve.Points]
+            xs = [float(pt[0]) for pt in pts]
             ys = [float(pt[1]) for pt in pts]
+            width_x = max(xs) - min(xs)
             depth_y = max(ys) - min(ys)
-            if depth_y <= wall_seg.thickness_m + 1e-4:
+            height_z = float(solid.Depth)
+            op_mat = np.asarray(
+                util_placement.get_local_placement(opening_el.ObjectPlacement), dtype=np.float64
+            )
+            got_sill_z = float(op_mat[2, 3])
+            got_head_z = got_sill_z + height_z
+            exp_w = float(exp_op.u_end_m - exp_op.u_start_m)
+            if abs(width_x - exp_w) > WALL_AXIS_TOL_M:
+                errors.append(
+                    f"Opening {opening_el.Name}: width {width_x:.4f} m != expected {exp_w:.4f} m"
+                )
+            if abs(got_sill_z - float(exp_op.z_sill_m)) > WALL_AXIS_TOL_M:
+                errors.append(
+                    f"Opening {opening_el.Name}: sill Z {got_sill_z:.4f} m != expected "
+                    f"{exp_op.z_sill_m:.4f} m"
+                )
+            if abs(got_head_z - float(exp_op.z_head_m)) > WALL_AXIS_TOL_M:
+                errors.append(
+                    f"Opening {opening_el.Name}: head Z {got_head_z:.4f} m != expected "
+                    f"{exp_op.z_head_m:.4f} m"
+                )
+            if wall_seg is not None and depth_y <= wall_seg.thickness_m + 1e-4:
                 errors.append(
                     f"Opening {opening_el.Name}: depth {depth_y:.3f} m <= wall thickness "
                     f"{wall_seg.thickness_m:.3f} m"
                 )
 
-    # Verify IfcSpace triangulated floor area matches RoomPolygon.area_m2 within 1%
+    for missing_o in sorted(set(opening_by_key) - seen_openings):
+        errors.append(
+            f"Missing expected IfcOpeningElement on {missing_o[0]} (OpeningID={missing_o[1]})"
+        )
+
+    # Verify IfcDoor and IfcWindow parity + host, dimensions, and kind match
+    for ifc_cls, exp_kind in (("IfcDoor", "door"), ("IfcWindow", "window")):
+        expected_fillings = {k: op for k, op in opening_by_key.items() if op.kind == exp_kind}
+        seen_fillings: set[tuple[str, int]] = set()
+        for fill_el in ifc_model.by_type(ifc_cls):
+            f_pset = util_element.get_pset(fill_el, "Pset_LaserScanverterQA") or {}
+            op_id = f_pset.get("OpeningID")
+            host_id = f_pset.get("HostWallID")
+            container = util_element.get_container(fill_el)
+            storey_name = str(getattr(container, "Name", "") or "")
+            if op_id is None:
+                errors.append(f"{ifc_cls} {fill_el.Name}: missing OpeningID in QA pset")
+                continue
+            f_key = (storey_name, int(op_id))
+            if f_key not in expected_fillings:
+                errors.append(
+                    f"Unexpected extra {ifc_cls} {fill_el.Name} ({storey_name}, OpeningID={op_id})"
+                )
+                continue
+            if f_key in seen_fillings:
+                errors.append(
+                    f"Duplicate {ifc_cls} {fill_el.Name} ({storey_name}, OpeningID={op_id})"
+                )
+                continue
+            seen_fillings.add(f_key)
+            exp_op = expected_fillings[f_key]
+            if host_id is None or int(host_id) != int(exp_op.host_wall_id):
+                errors.append(
+                    f"{ifc_cls} {fill_el.Name}: HostWallID {host_id} != expected "
+                    f"{exp_op.host_wall_id}"
+                )
+            exp_w = float(exp_op.u_end_m - exp_op.u_start_m)
+            exp_h = float(exp_op.z_head_m - exp_op.z_sill_m)
+            got_w = float(getattr(fill_el, "OverallWidth", 0.0) or 0.0)
+            got_h = float(getattr(fill_el, "OverallHeight", 0.0) or 0.0)
+            if abs(got_w - exp_w) > WALL_AXIS_TOL_M or abs(got_h - exp_h) > WALL_AXIS_TOL_M:
+                errors.append(
+                    f"{ifc_cls} {fill_el.Name}: size ({got_w:.4f}, {got_h:.4f}) != expected "
+                    f"({exp_w:.4f}, {exp_h:.4f})"
+                )
+        for missing_f in sorted(set(expected_fillings) - seen_fillings):
+            errors.append(
+                f"Missing expected {ifc_cls} on {missing_f[0]} (OpeningID={missing_f[1]})"
+            )
+
+    # Verify IfcSpace parity and triangulated floor area match within 1%
     for space_el in ifc_model.by_type("IfcSpace"):
         parent = util_element.get_aggregate(space_el)
         storey_name = str(getattr(parent, "Name", "") or "")
         room_key = (storey_name, str(space_el.Name or ""))
         expected_list = room_by_key.get(room_key)
         if not expected_list:
+            errors.append(
+                f"Unexpected or duplicate IfcSpace {space_el.Name} on storey '{storey_name}'"
+            )
             continue
         got_area = _compute_space_floor_area_geom(space_el, ifc_geom)
         if got_area is None:
@@ -438,6 +582,13 @@ def _run_roundtrip_geometry_audit(
             errors.append(
                 f"IfcSpace {space_el.Name}: area {got_area:.3f} m2 vs expected "
                 f"{expected_area:.3f} m2 (rel_err={rel_err:.4f} > 0.01)"
+            )
+
+    for room_key, rem_areas in sorted(room_by_key.items()):
+        for rem_a in rem_areas:
+            errors.append(
+                f"Missing expected IfcSpace '{room_key[1]}' on storey '{room_key[0]}' "
+                f"(expected net area {rem_a:.3f} m2)"
             )
 
     return len(errors) == 0, max_wall_err, max_space_rel_err, tuple(errors)
@@ -802,6 +953,125 @@ def _sample_wall_xy(wall: WallSegment) -> tuple[np.ndarray, np.ndarray]:
     return cx + radius * np.cos(angles), cy + radius * np.sin(angles)
 
 
+def audit_room_accessibility(graphs: Sequence[WallTopologyGraph]) -> dict[str, Any]:
+    """Build per-storey room-passage connectivity graphs and flag isolated spaces."""
+    levels_out: list[dict[str, Any]] = []
+    total_isolated = 0
+
+    for graph in graphs:
+        lbl = graph.label or f"L{graph.level_id + 1}"
+        rooms = list(graph.rooms)
+        n_rooms = len(rooms)
+        if n_rooms == 0:
+            levels_out.append(
+                {
+                    "level": lbl,
+                    "room_count": 0,
+                    "connected_component_count": 0,
+                    "isolated_room_count": 0,
+                    "isolated_rooms": [],
+                    "passage_edge_count": 0,
+                }
+            )
+            continue
+
+        wall_by_id = {int(w.wall_id): w for w in graph.walls}
+        adj: dict[int, set[int]] = {i: set() for i in range(n_rooms)}
+        has_external_entry = [False] * n_rooms
+        passage_edges: list[tuple[str, str, int, str]] = []
+
+        # Helper to compute distance from opening midpoint to a room polygon.
+        try:
+            from shapely.geometry import Point, Polygon
+
+            room_polys = [
+                Polygon(
+                    r.exterior_xy.tolist(),
+                    [h.tolist() for h in r.holes_xy if len(h) >= 3],
+                )
+                for r in rooms
+            ]
+            has_shapely = True
+        except ImportError:
+            room_polys = []
+            has_shapely = False
+
+        for op in graph.openings:
+            if op.kind not in ("door", "full_opening"):
+                continue
+            host = wall_by_id.get(int(op.host_wall_id))
+            if host is None:
+                continue
+            p1 = np.asarray(host.p1_xy, dtype=np.float64)
+            p2 = np.asarray(host.p2_xy, dtype=np.float64)
+            axis = p2 - p1
+            wlen = float(np.hypot(axis[0], axis[1]))
+            u_mid = 0.5 * (float(op.u_start_m) + float(op.u_end_m))
+            mid_xy = p1 + (axis / max(wlen, 1e-9)) * u_mid
+            tol = max(0.5 * float(host.thickness_m) + 0.35, 0.50)
+
+            touching: list[int] = []
+            for r_idx, room in enumerate(rooms):
+                if has_shapely:
+                    if (
+                        float(room_polys[r_idx].distance(Point(float(mid_xy[0]), float(mid_xy[1]))))
+                        <= tol
+                    ):
+                        touching.append(r_idx)
+                elif int(host.wall_id) in room.bounding_wall_ids:
+                    touching.append(r_idx)
+
+            if len(touching) >= 2:
+                for i in range(len(touching)):
+                    for j in range(i + 1, len(touching)):
+                        ri, rj = touching[i], touching[j]
+                        adj[ri].add(rj)
+                        adj[rj].add(ri)
+                        passage_edges.append(
+                            (rooms[ri].name, rooms[rj].name, int(op.opening_id), str(op.kind))
+                        )
+            elif len(touching) == 1:
+                has_external_entry[touching[0]] = True
+
+        # Connected components
+        visited: set[int] = set()
+        comp_count = 0
+        for i in range(n_rooms):
+            if i in visited:
+                continue
+            comp_count += 1
+            stack = [i]
+            visited.add(i)
+            while stack:
+                cur = stack.pop()
+                for nb in adj[cur]:
+                    if nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+
+        isolated = [
+            rooms[i].name
+            for i in range(n_rooms)
+            if (n_rooms > 1 and len(adj[i]) == 0 and not has_external_entry[i])
+        ]
+        total_isolated += len(isolated)
+        levels_out.append(
+            {
+                "level": lbl,
+                "room_count": n_rooms,
+                "connected_component_count": comp_count,
+                "isolated_room_count": len(isolated),
+                "isolated_rooms": isolated,
+                "passage_edge_count": len(passage_edges),
+            }
+        )
+
+    return {
+        "isolated_room_count": total_isolated,
+        "levels": levels_out,
+    }
+
+
 def write_qa_report(
     graphs: tuple[WallTopologyGraph, ...],
     validation: IFCValidationResult,
@@ -816,6 +1086,7 @@ def write_qa_report(
     peak_gpu_vram_mb: float = 0.0,
     stage_python_alloc_mb: tuple[tuple[str, float], ...] = (),
     provenance: dict[str, Any] | None = None,
+    opening_mutations: Sequence[dict[str, Any]] | None = None,
 ) -> ParametricBIMArtifact:
     """Write qa_summary.json, QA_REPORT.md, and optional PNG plan overlays."""
     out_root = Path(out_dir)
@@ -879,11 +1150,22 @@ def write_qa_report(
     for graph in graphs:
         for item in audit_opening_clearances(graph.openings, graph.walls):
             opening_clearance_items.append({"level": graph.label, **item})
+    clearance_unavailable = any(
+        item.get("clearance_check_available") is False for item in opening_clearance_items
+    )
     opening_conflict_items = [
         item
         for item in opening_clearance_items
-        if float(item["occupied_frac"]) > 0.05 or float(item["clear_strip_m"]) <= 0.0
+        if item.get("clearance_check_available") is True
+        and (
+            float(item["occupied_frac"]) > 0.05  # type: ignore[arg-type]
+            or float(item["clear_strip_m"]) <= 0.0  # type: ignore[arg-type]
+        )
     ]
+    opening_conflict_count: int | None = (
+        None if clearance_unavailable else len(opening_conflict_items)
+    )
+    room_access = audit_room_accessibility(graphs)
 
     plot_paths: list[str] = []
     if render_plots:
@@ -933,11 +1215,14 @@ def write_qa_report(
             "geometry_errors": list(validation.geometry_errors),
         },
         "geometry_conflicts": {
-            "opening_clearance_conflict_count": len(opening_conflict_items),
+            "clearance_check_available": not clearance_unavailable,
+            "opening_clearance_conflict_count": opening_conflict_count,
             "opening_clearance_conflicts": opening_conflict_items,
             "room_wall_overlap_count": room_wall_conflict_count,
             "room_wall_overlap_total_m2": round(total_room_wall_overlap_m2, 4),
+            "isolated_room_count": int(room_access["isolated_room_count"]),
         },
+        "room_accessibility": room_access,
         "coverage": {
             "status": "unknown_without_reference_grid",
             "floor_coverage_frac": None,
@@ -963,6 +1248,7 @@ def write_qa_report(
             "count": len(all_openings),
             "by_source": opening_source_counts,
             "clearance_audit": opening_clearance_items,
+            "mutations": list(opening_mutations or ()),
         },
         "rooms": {
             "count": len(all_rooms),

@@ -485,13 +485,15 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     del chunk
 
             final_graphs: list[WallTopologyGraph] = []
+            all_opening_mutations: list[dict[str, object]] = []
             for graph, profiler, bundle, edge_dec in zip(
                 raw_graphs, profilers, bev_bundles, edge_decisions_by_lvl, strict=True
             ):
-                rej_ops: list[dict[str, object]] | None = (
-                    [] if config.debug_dir is not None else None
-                )
+                rej_ops: list[dict[str, object]] = []
                 openings = extract_wall_openings(profiler, bundle, rejected_out=rej_ops)
+                lbl = graph.label or f"L{graph.level_id + 1}"
+                for item in rej_ops:
+                    all_opening_mutations.append({"level": lbl, **item})
                 final_graph = dataclasses.replace(graph, openings=openings)
                 final_graphs.append(final_graph)
                 if config.debug_dir is not None:
@@ -544,6 +546,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             peak_gpu_vram_mb=peak_vram_mb,
             stage_python_alloc_mb=tuple(stage_peaks),
             provenance=_collect_provenance(config),
+            opening_mutations=all_opening_mutations,
         )
         return artifact
     finally:

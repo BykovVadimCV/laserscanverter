@@ -874,3 +874,67 @@ def test_t5_u12_room_wall_solid_check_and_stepped_slab_single_assignment(tmp_pat
     p1 = Polygon(out1[0][0].tolist())
     p2 = Polygon(out2[0][0].tolist())
     assert p1.intersection(p2).area <= 1e-6
+
+
+def test_t5_u13_negative_controls_finite_cap_window_and_room_accessibility(tmp_path: Path) -> None:
+    """Verify negative controls fail acceptance, finite-cap keeps joint window, and room access."""
+    from laserscanverter.contracts import is_export_accepted
+    from laserscanverter.export.ifc4_archicad import export_ifc4_archicad
+    from laserscanverter.export.qa_report import audit_ifc_export, audit_room_accessibility
+    from laserscanverter.geometry.openings_uz import (
+        OpeningConfig,
+        audit_opening_clearances,
+        filter_openings_against_walls,
+    )
+
+    # 1. Exact joint-adjacent 650 mm window control (350 mm neighbor ends 20 mm before window).
+    points = [(0.0, 0.0), (1.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]
+    walls = tuple(
+        _make_wall(i, a, b, thickness_m=0.35 if i == 0 else 0.20)
+        for i, (a, b) in enumerate(zip(points, points[1:] + points[:1], strict=True))
+    )
+    room = _make_room(0, "Control", points, wall_ids=tuple(range(5)))
+    target = OpeningElement(0, 1, "window", 0.02, 0.67, 0.8, 2.1, 0.9, "jamb_recess", ())
+
+    kept = filter_openings_against_walls((target,), walls, config=OpeningConfig())
+    assert len(kept) == 1
+    assert abs((kept[0].u_end_m - kept[0].u_start_m) - 0.65) < 1e-6
+    audit_clr = audit_opening_clearances(kept, walls)
+    assert audit_clr[0]["clearance_check_available"] is True
+    assert float(audit_clr[0]["occupied_frac"]) == 0.0
+
+    # 2. Negative controls: missing window and missing space must FAIL audit & is_export_accepted.
+    manifest = _make_manifest()
+    expected = _make_graph(0, "L1", walls, (), (target,), (room,))
+
+    full_path = export_ifc4_archicad((expected,), manifest, tmp_path / "control_full.ifc")
+    full_audit = audit_ifc_export(full_path, (expected,), manifest)
+    assert is_export_accepted(full_audit) is True
+
+    miss_win_graph = _make_graph(0, "L1", walls, (), (), (room,))
+    miss_win_path = export_ifc4_archicad((miss_win_graph,), manifest, tmp_path / "missing_win.ifc")
+    miss_win_audit = audit_ifc_export(miss_win_path, (expected,), manifest)
+    assert miss_win_audit.geometry_roundtrip_valid is False
+    assert is_export_accepted(miss_win_audit) is False
+
+    miss_sp_graph = _make_graph(0, "L1", walls, (), (target,), ())
+    miss_sp_path = export_ifc4_archicad((miss_sp_graph,), manifest, tmp_path / "missing_space.ifc")
+    miss_sp_audit = audit_ifc_export(miss_sp_path, (expected,), manifest)
+    assert miss_sp_audit.geometry_roundtrip_valid is False
+    assert is_export_accepted(miss_sp_audit) is False
+
+    # 3. Room accessibility audit catches isolated rooms when passage door is absent.
+    w_div = _make_wall(10, (2.0, 0.0), (2.0, 3.0), thickness_m=0.12, is_external=False)
+    r_left = _make_room(0, "Left", [(0.0, 0.0), (2.0, 0.0), (2.0, 3.0), (0.0, 3.0)], wall_ids=(10,))
+    r_right = _make_room(
+        1, "Right", [(2.0, 0.0), (4.0, 0.0), (4.0, 3.0), (2.0, 3.0)], wall_ids=(10,)
+    )
+    door_mid = OpeningElement(0, 10, "door", 1.0, 1.9, 0.0, 2.1, 0.9, "density_drop", ())
+    acc_conn = audit_room_accessibility(
+        (_make_graph(0, "L1", (w_div,), (), (door_mid,), (r_left, r_right)),)
+    )
+    assert acc_conn["isolated_room_count"] == 0
+    assert acc_conn["levels"][0]["connected_component_count"] == 1
+    acc_iso = audit_room_accessibility((_make_graph(0, "L1", (w_div,), (), (), (r_left, r_right)),))
+    assert acc_iso["isolated_room_count"] == 2
+    assert acc_iso["levels"][0]["connected_component_count"] == 2

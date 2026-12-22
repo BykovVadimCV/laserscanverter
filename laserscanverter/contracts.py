@@ -884,11 +884,19 @@ def is_export_accepted(validation: IFCValidationResult) -> bool:
     """Single canonical acceptance decision shared by CLI, pipeline, and benchmark gates."""
     return bool(
         validation.schema_valid
-        and validation.reconstruction_complete
+        and validation.reconstruction_complete is True
         and validation.brep_fallback_count == 0
         and validation.missing_qa_pset_count == 0
         and validation.orphan_filling_count == 0
+        and validation.georeference_valid
         and validation.geometry_roundtrip_valid
+        and len(validation.geometry_errors) == 0
+        and validation.wall_count_ifc == validation.wall_count_expected
+        and validation.junction_count_ifc == validation.junction_count_expected
+        and validation.opening_count_ifc == validation.opening_count_expected
+        and validation.door_count_ifc == validation.door_count_expected
+        and validation.window_count_ifc == validation.window_count_expected
+        and validation.space_count_ifc == validation.space_count_expected
     )
 
 

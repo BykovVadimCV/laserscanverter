@@ -643,23 +643,34 @@ def extract_wall_openings(
 
             sub_void = clean_void[u_c_lo:u_c_hi, :]
             v_lbl, n_vcomp = ndimage.label(sub_void, structure=struct_8)
-            best_area = 0.0
-            best_box: tuple[int, int, int, int] | None = None
+            qualifying_void_boxes: list[tuple[float, tuple[int, int, int, int]]] = []
             for vc in range(1, n_vcomp + 1):
                 m_vc = v_lbl == vc
                 area = float(m_vc.sum()) * (px * px)
-                if area > best_area:
-                    us_v, zs_v = np.nonzero(m_vc)
-                    h_m = (int(zs_v.max()) - int(zs_v.min()) + 1) * px
-                    w_m = (int(us_v.max()) - int(us_v.min()) + 1) * px
-                    if w_m >= cfg.min_open_width_m and h_m >= cfg.min_open_height_m:
-                        best_area = area
-                        best_box = (
-                            u_c_lo + int(us_v.min()),
-                            u_c_lo + int(us_v.max()) + 1,
-                            int(zs_v.min()),
-                            int(zs_v.max()) + 1,
+                if area < cfg.min_void_area_m2:
+                    continue
+                us_v, zs_v = np.nonzero(m_vc)
+                h_m = (int(zs_v.max()) - int(zs_v.min()) + 1) * px
+                w_m = (int(us_v.max()) - int(us_v.min()) + 1) * px
+                if w_m >= cfg.min_open_width_m and h_m >= cfg.min_open_height_m:
+                    qualifying_void_boxes.append(
+                        (
+                            area,
+                            (
+                                u_c_lo + int(us_v.min()),
+                                u_c_lo + int(us_v.max()) + 1,
+                                int(zs_v.min()),
+                                int(zs_v.max()) + 1,
+                            ),
                         )
+                    )
+            qualifying_void_boxes.sort(key=lambda item: item[1][0])
+            best_area = max((a for a, _ in qualifying_void_boxes), default=0.0)
+            best_box = (
+                max(qualifying_void_boxes, key=lambda item: item[0])[1]
+                if qualifying_void_boxes
+                else None
+            )
 
             use_ext_box = False
             ext_box: tuple[int, int, int, int] | None = None
@@ -700,24 +711,34 @@ def extract_wall_openings(
                 sorted({img_id for pr in matching_priors for img_id in pr.supporting_image_ids})
             )
 
-            source: OpeningSource
+            candidate_spans: list[tuple[float, float, float, float, OpeningSource]] = []
             if use_ext_box and ext_box is not None:
                 u0_i, u1_i, z0_i, z1_i = ext_box
-                u_start = u0_i * px
-                u_end = u1_i * px
-                z_sill = cw.z_origin_m + z0_i * px
-                z_head = cw.z_origin_m + z1_i * px
-                if ext_void_frac >= 0.40:
-                    source = "density_drop"
-                else:
-                    source = "jamb_recess+pano" if matching_priors else "jamb_recess"
-            elif best_box is not None and best_area >= cfg.min_void_area_m2:
-                u0_i, u1_i, z0_i, z1_i = best_box
-                u_start = u0_i * px
-                u_end = u1_i * px
-                z_sill = cw.z_origin_m + z0_i * px
-                z_head = cw.z_origin_m + z1_i * px
-                source = "density_drop"
+                ext_src: OpeningSource = (
+                    "density_drop"
+                    if ext_void_frac >= 0.40
+                    else ("jamb_recess+pano" if matching_priors else "jamb_recess")
+                )
+                candidate_spans.append(
+                    (
+                        u0_i * px,
+                        u1_i * px,
+                        cw.z_origin_m + z0_i * px,
+                        cw.z_origin_m + z1_i * px,
+                        ext_src,
+                    )
+                )
+            elif qualifying_void_boxes:
+                for _, (u0_i, u1_i, z0_i, z1_i) in qualifying_void_boxes:
+                    candidate_spans.append(
+                        (
+                            u0_i * px,
+                            u1_i * px,
+                            cw.z_origin_m + z0_i * px,
+                            cw.z_origin_m + z1_i * px,
+                            "density_drop",
+                        )
+                    )
             else:
                 # Jamb-recess path for flush closed doors & frameless glazing.
                 sub_dense = story_valid[u_c_lo:u_c_hi, :] & (
@@ -749,162 +770,175 @@ def extract_wall_openings(
 
                 if best_r_box is not None and best_r_area >= cfg.min_void_area_m2:
                     u0_i, u1_i, z0_i, z1_i = best_r_box
-                    u_start = u0_i * px
-                    u_end = u1_i * px
-                    z_sill = cw.z_origin_m + z0_i * px
-                    z_head = cw.z_origin_m + z1_i * px
-                    source = "jamb_recess+pano" if matching_priors else "jamb_recess"
+                    candidate_spans.append(
+                        (
+                            u0_i * px,
+                            u1_i * px,
+                            cw.z_origin_m + z0_i * px,
+                            cw.z_origin_m + z1_i * px,
+                            "jamb_recess+pano" if matching_priors else "jamb_recess",
+                        )
+                    )
                 elif matching_priors:
                     best_pr = max(matching_priors, key=lambda pr: pr.confidence)
                     span_pr = _project_prior_to_wall(best_pr, cw)
                     if span_pr is None:
                         continue
-                    u_start, u_end = span_pr
-                    z_sill, z_head = best_pr.z_sill_m, best_pr.z_head_m
-                    source = "pano_prior_only"
+                    candidate_spans.append(
+                        (
+                            span_pr[0],
+                            span_pr[1],
+                            best_pr.z_sill_m,
+                            best_pr.z_head_m,
+                            "pano_prior_only",
+                        )
+                    )
                 else:
                     continue
 
-            # Clamp u to [end_margin_m, length_m - end_margin_m].
-            u_start = max(cfg.end_margin_m, float(u_start))
-            u_end = min(cw.length_m - cfg.end_margin_m, float(u_end))
-            if u_end - u_start < cfg.min_open_width_m:
-                if rejected_out is not None:
-                    rejected_out.append(
-                        {
-                            "host_wall_id": int(cw.wall.wall_id),
-                            "reason": "below_min_open_width",
-                            "u_start_m": round(float(u_start), 3),
-                            "u_end_m": round(float(u_end), 3),
-                            "width_m": round(float(u_end - u_start), 3),
-                            "height_m": round(float(z_head - z_sill), 3),
-                        }
-                    )
-                continue
-
-            # Snap sill/head to local z_floor/z_ceil within tolerances.
-            c_slice = slice(
-                max(0, int(math.floor(u_start / px))),
-                min(n_u, max(1, int(math.ceil(u_end / px)))),
-            )
-            local_floor = float(np.median(cw.z_floor_col[c_slice]))
-            local_ceil = float(np.median(cw.z_ceil_col[c_slice]))
-
-            if abs(z_sill - local_floor) <= cfg.floor_snap_tol_m or z_sill < local_floor:
-                z_sill = local_floor
-            if abs(z_head - local_ceil) <= cfg.ceil_snap_tol_m or z_head > local_ceil:
-                z_head = local_ceil
-
-            z_sill = max(cw.wall.z_bottom_m, float(z_sill))
-            z_head = min(cw.wall.z_top_m, float(z_head))
-            open_h = float(z_head - z_sill)
-            if open_h < cfg.min_open_height_m:
-                if rejected_out is not None:
-                    rejected_out.append(
-                        {
-                            "host_wall_id": int(cw.wall.wall_id),
-                            "reason": "below_min_open_height",
-                            "u_start_m": round(float(u_start), 3),
-                            "u_end_m": round(float(u_end), 3),
-                            "width_m": round(float(u_end - u_start), 3),
-                            "height_m": round(open_h, 3),
-                        }
-                    )
-                continue
-
-            # Classify opening archetype from geometry + semantic probabilities.
-            touches_floor = (z_sill - local_floor) <= cfg.floor_snap_tol_m
-            touches_ceil = (local_ceil - z_head) <= cfg.ceil_snap_tol_m
-            has_sem_or_prior = bool(float(np.max(p_open[c_slice])) >= cfg.sem_open_min) or bool(
-                matching_priors
-            )
-            has_phys_door = (not cw.wall.is_external) and bool(np.any(phys_door_cols[c_slice]))
-            if (not has_sem_or_prior) and (not has_phys_door) and touches_floor:
-                if rejected_out is not None:
-                    rejected_out.append(
-                        {
-                            "host_wall_id": int(cw.wall.wall_id),
-                            "reason": "floor_void_without_sem_or_phys_door",
-                            "u_start_m": round(float(u_start), 3),
-                            "u_end_m": round(float(u_end), 3),
-                            "width_m": round(float(u_end - u_start), 3),
-                            "height_m": round(open_h, 3),
-                        }
-                    )
-                continue
-
-            mean_pd = float(np.mean(p_door[c_slice]))
-            mean_pw = float(np.mean(p_win[c_slice]))
-            mean_pf = float(np.mean(p_full[c_slice]))
-
-            kind: OpeningKind
-            if touches_floor and touches_ceil:
-                kind = "full_opening"
-            elif touches_floor:
-                if open_h < cfg.min_door_height_m:
+            for u_start, u_end, z_sill, z_head, source in candidate_spans:
+                # Clamp u to [end_margin_m, length_m - end_margin_m].
+                u_start = max(cfg.end_margin_m, float(u_start))
+                u_end = min(cw.length_m - cfg.end_margin_m, float(u_end))
+                if u_end - u_start < cfg.min_open_width_m:
                     if rejected_out is not None:
                         rejected_out.append(
                             {
                                 "host_wall_id": int(cw.wall.wall_id),
-                                "reason": "below_min_door_height",
+                                "reason": "below_min_open_width",
+                                "u_start_m": round(float(u_start), 3),
+                                "u_end_m": round(float(u_end), 3),
+                                "width_m": round(float(u_end - u_start), 3),
+                                "height_m": round(float(z_head - z_sill), 3),
+                            }
+                        )
+                    continue
+
+                # Snap sill/head to local z_floor/z_ceil within tolerances.
+                c_slice = slice(
+                    max(0, int(math.floor(u_start / px))),
+                    min(n_u, max(1, int(math.ceil(u_end / px)))),
+                )
+                local_floor = float(np.median(cw.z_floor_col[c_slice]))
+                local_ceil = float(np.median(cw.z_ceil_col[c_slice]))
+
+                if abs(z_sill - local_floor) <= cfg.floor_snap_tol_m or z_sill < local_floor:
+                    z_sill = local_floor
+                if abs(z_head - local_ceil) <= cfg.ceil_snap_tol_m or z_head > local_ceil:
+                    z_head = local_ceil
+
+                z_sill = max(cw.wall.z_bottom_m, float(z_sill))
+                z_head = min(cw.wall.z_top_m, float(z_head))
+                open_h = float(z_head - z_sill)
+                if open_h < cfg.min_open_height_m:
+                    if rejected_out is not None:
+                        rejected_out.append(
+                            {
+                                "host_wall_id": int(cw.wall.wall_id),
+                                "reason": "below_min_open_height",
                                 "u_start_m": round(float(u_start), 3),
                                 "u_end_m": round(float(u_end), 3),
                                 "width_m": round(float(u_end - u_start), 3),
                                 "height_m": round(open_h, 3),
-                                "z_sill_m": round(float(z_sill), 3),
-                                "z_head_m": round(float(z_head), 3),
                             }
                         )
                     continue
-                kind = "full_opening" if (mean_pf > mean_pd + 0.25 and mean_pf > 0.50) else "door"
-            else:
-                kind = "window"
 
-            sem_conf = max(mean_pd, mean_pw, mean_pf)
-            if matching_priors:
-                sem_conf = max(sem_conf, max(pr.confidence for pr in matching_priors))
-            if not has_sem_or_prior:
-                sem_conf = max(sem_conf, cfg.ext_window_phys_conf)
+                # Classify opening archetype from geometry + semantic probabilities.
+                touches_floor = (z_sill - local_floor) <= cfg.floor_snap_tol_m
+                touches_ceil = (local_ceil - z_head) <= cfg.ceil_snap_tol_m
+                has_sem_or_prior = bool(float(np.max(p_open[c_slice])) >= cfg.sem_open_min) or bool(
+                    matching_priors
+                )
+                has_phys_door = (not cw.wall.is_external) and bool(np.any(phys_door_cols[c_slice]))
+                if (not has_sem_or_prior) and (not has_phys_door) and touches_floor:
+                    if rejected_out is not None:
+                        rejected_out.append(
+                            {
+                                "host_wall_id": int(cw.wall.wall_id),
+                                "reason": "floor_void_without_sem_or_phys_door",
+                                "u_start_m": round(float(u_start), 3),
+                                "u_end_m": round(float(u_end), 3),
+                                "width_m": round(float(u_end - u_start), 3),
+                                "height_m": round(open_h, 3),
+                            }
+                        )
+                    continue
 
-            # Enforce non-overlapping openings on the same host wall.
-            if any(
-                min(u_end, prev.u_end_m) - max(u_start, prev.u_start_m) > 0.0
-                for prev in wall_emitted
-            ):
-                continue
+                mean_pd = float(np.mean(p_door[c_slice]))
+                mean_pw = float(np.mean(p_win[c_slice]))
+                mean_pf = float(np.mean(p_full[c_slice]))
 
-            # Inferred connectors with zero face support need independent jamb evidence.
-            is_inferred_connector = (
-                len(cw.wall.source_face_ids) == 0
-                and float(cw.wall.tile_support_frac) < cfg.min_host_tile_support_frac
-            )
-            if is_inferred_connector and source != "jamb_recess":
-                if rejected_out is not None:
-                    rejected_out.append(
-                        {
-                            "host_wall_id": int(cw.wall.wall_id),
-                            "reason": "inferred_connector_without_jamb_evidence",
-                            "u_start_m": round(float(u_start), 3),
-                            "u_end_m": round(float(u_end), 3),
-                            "width_m": round(float(u_end - u_start), 3),
-                            "height_m": round(open_h, 3),
-                        }
+                kind: OpeningKind
+                if touches_floor and touches_ceil:
+                    kind = "full_opening"
+                elif touches_floor:
+                    if open_h < cfg.min_door_height_m:
+                        if rejected_out is not None:
+                            rejected_out.append(
+                                {
+                                    "host_wall_id": int(cw.wall.wall_id),
+                                    "reason": "below_min_door_height",
+                                    "u_start_m": round(float(u_start), 3),
+                                    "u_end_m": round(float(u_end), 3),
+                                    "width_m": round(float(u_end - u_start), 3),
+                                    "height_m": round(open_h, 3),
+                                    "z_sill_m": round(float(z_sill), 3),
+                                    "z_head_m": round(float(z_head), 3),
+                                }
+                            )
+                        continue
+                    kind = (
+                        "full_opening" if (mean_pf > mean_pd + 0.25 and mean_pf > 0.50) else "door"
                     )
-                continue
+                else:
+                    kind = "window"
 
-            elem = OpeningElement(
-                opening_id=len(openings) + len(wall_emitted),
-                host_wall_id=cw.wall.wall_id,
-                kind=kind,
-                u_start_m=u_start,
-                u_end_m=u_end,
-                z_sill_m=z_sill,
-                z_head_m=z_head,
-                confidence=float(np.clip(sem_conf, 0.0, 1.0)),
-                source=source,
-                panorama_image_ids=pano_ids,
-            )
-            wall_emitted.append(elem)
+                sem_conf = max(mean_pd, mean_pw, mean_pf)
+                if matching_priors:
+                    sem_conf = max(sem_conf, max(pr.confidence for pr in matching_priors))
+                if not has_sem_or_prior:
+                    sem_conf = max(sem_conf, cfg.ext_window_phys_conf)
+
+                # Enforce non-overlapping openings on the same host wall.
+                if any(
+                    min(u_end, prev.u_end_m) - max(u_start, prev.u_start_m) > 0.0
+                    for prev in wall_emitted
+                ):
+                    continue
+
+                # Inferred connectors with zero face support need independent jamb evidence.
+                is_inferred_connector = (
+                    len(cw.wall.source_face_ids) == 0
+                    and float(cw.wall.tile_support_frac) < cfg.min_host_tile_support_frac
+                )
+                if is_inferred_connector and source != "jamb_recess":
+                    if rejected_out is not None:
+                        rejected_out.append(
+                            {
+                                "host_wall_id": int(cw.wall.wall_id),
+                                "reason": "inferred_connector_without_jamb_evidence",
+                                "u_start_m": round(float(u_start), 3),
+                                "u_end_m": round(float(u_end), 3),
+                                "width_m": round(float(u_end - u_start), 3),
+                                "height_m": round(open_h, 3),
+                            }
+                        )
+                    continue
+
+                elem = OpeningElement(
+                    opening_id=len(openings) + len(wall_emitted),
+                    host_wall_id=cw.wall.wall_id,
+                    kind=kind,
+                    u_start_m=u_start,
+                    u_end_m=u_end,
+                    z_sill_m=z_sill,
+                    z_head_m=z_head,
+                    confidence=float(np.clip(sem_conf, 0.0, 1.0)),
+                    source=source,
+                    panorama_image_ids=pano_ids,
+                )
+                wall_emitted.append(elem)
 
         openings.extend(wall_emitted)
 
@@ -918,7 +952,7 @@ def extract_wall_openings(
 
 
 def _wall_footprint_polygon(wall: WallSegment) -> object | None:
-    """Build a Shapely 2D square-capped footprint polygon for a straight wall."""
+    """Build a Shapely 2D finite (flat-capped) footprint polygon matching IFC wall export."""
     if wall.arc_radius_m is not None:
         return None
     try:
@@ -930,7 +964,7 @@ def _wall_footprint_polygon(wall: WallSegment) -> object | None:
     if float(np.hypot(*(p2 - p1))) < 1e-4 or float(wall.thickness_m) <= 1e-4:
         return None
     return LineString([tuple(p1), tuple(p2)]).buffer(
-        0.5 * float(wall.thickness_m), cap_style="square", join_style="mitre"
+        0.5 * float(wall.thickness_m), cap_style="flat", join_style="mitre"
     )
 
 
@@ -939,7 +973,7 @@ def _opening_clearance_metrics(
     host_wall: WallSegment,
     other_walls: Sequence[WallSegment],
     z_fractions: Sequence[float] = (0.20, 0.50, 0.80),
-) -> tuple[float, float, float, float, float]:
+) -> tuple[float | None, float | None, float, float, float]:
     """Compute (occupied_frac, clear_strip_m, u_clear_start, u_clear_end, nominal_width_m)."""
     nominal_w = float(opening.u_end_m - opening.u_start_m)
     if host_wall.arc_radius_m is not None or nominal_w <= 1e-4:
@@ -948,7 +982,7 @@ def _opening_clearance_metrics(
         from shapely.geometry import LineString, Polygon
         from shapely.ops import unary_union
     except ImportError:
-        return 0.0, nominal_w, float(opening.u_start_m), float(opening.u_end_m), nominal_w
+        return None, None, float(opening.u_start_m), float(opening.u_end_m), nominal_w
 
     p1 = np.asarray(host_wall.p1_xy, dtype=np.float64)
     p2 = np.asarray(host_wall.p2_xy, dtype=np.float64)
@@ -1024,10 +1058,10 @@ def audit_opening_clearances(
     walls: Sequence[WallSegment],
     *,
     z_fractions: Sequence[float] = (0.20, 0.50, 0.80),
-) -> list[dict[str, float | int | str]]:
+) -> list[dict[str, float | int | str | bool | None]]:
     """Audit each opening's footprint against every other wall and report lost width."""
     wall_by_id = {w.wall_id: w for w in walls}
-    results: list[dict[str, float | int | str]] = []
+    results: list[dict[str, float | int | str | bool | None]] = []
     for op in openings:
         host = wall_by_id.get(op.host_wall_id)
         if host is None:
@@ -1035,6 +1069,21 @@ def audit_opening_clearances(
         occ, clear_w, u0, u1, nom_w = _opening_clearance_metrics(
             op, host, walls, z_fractions=z_fractions
         )
+        if occ is None or clear_w is None:
+            results.append(
+                {
+                    "opening_id": int(op.opening_id),
+                    "host_wall_id": int(op.host_wall_id),
+                    "kind": str(op.kind),
+                    "clearance_check_available": False,
+                    "nominal_width_m": round(nom_w, 4),
+                    "clear_strip_m": None,
+                    "occupied_frac": None,
+                    "lost_left_m": None,
+                    "lost_right_m": None,
+                }
+            )
+            continue
         lost_left = max(0.0, u0 - float(op.u_start_m)) if clear_w > 0.0 else nom_w
         lost_right = max(0.0, float(op.u_end_m) - u1) if clear_w > 0.0 else nom_w
         results.append(
@@ -1042,6 +1091,7 @@ def audit_opening_clearances(
                 "opening_id": int(op.opening_id),
                 "host_wall_id": int(op.host_wall_id),
                 "kind": str(op.kind),
+                "clearance_check_available": True,
                 "nominal_width_m": round(nom_w, 4),
                 "clear_strip_m": round(clear_w, 4),
                 "occupied_frac": round(occ, 4),
@@ -1074,6 +1124,9 @@ def filter_openings_against_walls(
         occ, clear_w, u0, u1, nom_w = _opening_clearance_metrics(
             op, host, walls, z_fractions=cfg.opening_clearance_z_fractions
         )
+        if occ is None or clear_w is None:
+            kept.append(op)
+            continue
         if occ <= cfg.max_opening_obstruction_frac and clear_w >= cfg.min_open_width_m:
             kept.append(op)
             continue
@@ -1095,7 +1148,29 @@ def filter_openings_against_walls(
             occ_t, clear_t, _, _, _ = _opening_clearance_metrics(
                 trimmed, host, walls, z_fractions=cfg.opening_clearance_z_fractions
             )
-            if occ_t <= cfg.max_opening_obstruction_frac and clear_t >= min_w:
+            if (
+                occ_t is not None
+                and clear_t is not None
+                and occ_t <= cfg.max_opening_obstruction_frac
+                and clear_t >= min_w
+            ):
+                if rejected_out is not None:
+                    rejected_out.append(
+                        {
+                            "host_wall_id": int(op.host_wall_id),
+                            "opening_id": int(op.opening_id),
+                            "kind": str(op.kind),
+                            "action": "trimmed",
+                            "reason": "trimmed_for_adjacent_wall_clearance",
+                            "u_start_before_m": round(float(op.u_start_m), 3),
+                            "u_end_before_m": round(float(op.u_end_m), 3),
+                            "u_start_after_m": round(float(u0), 3),
+                            "u_end_after_m": round(float(u1), 3),
+                            "nominal_width_m": round(nom_w, 3),
+                            "clear_strip_m": round(clear_w, 3),
+                            "occupied_frac": round(occ, 4),
+                        }
+                    )
                 kept.append(trimmed)
                 continue
 
@@ -1103,6 +1178,9 @@ def filter_openings_against_walls(
             rejected_out.append(
                 {
                     "host_wall_id": int(op.host_wall_id),
+                    "opening_id": int(op.opening_id),
+                    "kind": str(op.kind),
+                    "action": "rejected",
                     "reason": "obstructed_by_adjacent_wall",
                     "u_start_m": round(float(op.u_start_m), 3),
                     "u_end_m": round(float(op.u_end_m), 3),
