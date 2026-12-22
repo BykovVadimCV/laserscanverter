@@ -751,3 +751,126 @@ def test_t5_u9_cross_storey_wall_conflict_resolution() -> None:
     assert abs(resolved.walls[0].z_top_m - 1.83) < 1e-4
     assert abs(resolved.walls[1].z_top_m - 1.55) < 1e-4
     assert abs(resolved.walls[2].z_top_m - 4.55) < 1e-4
+
+
+def test_t5_u10_cross_storey_exact_crossing_span_split_and_void_preservation() -> None:
+    """Verify perpendicular crossing, partial-span splitting, and upper-room void preservation."""
+    from dataclasses import replace
+
+    from laserscanverter.geometry.cellplan_milp import resolve_cross_storey_wall_conflicts
+
+    # Case 1: Perpendicular upper wall crossing between 9-point probes (at x=0.5 m on an 8 m wall).
+    w_lo = _make_wall(0, (0.0, 0.0), (8.0, 0.0), thickness_m=0.20, z_bottom_m=0.0, z_top_m=5.0)
+    w_hi_cross = _make_wall(
+        1, (0.5, -1.0), (0.5, 1.0), thickness_m=0.20, z_bottom_m=3.0, z_top_m=5.5
+    )
+    res_cross = resolve_cross_storey_wall_conflicts(
+        _make_graph(0, "L1", (w_lo,), (), (), ()),
+        replace(_make_graph(1, "L2", (w_hi_cross,), (), (), ()), z_floor_median_m=3.0),
+    )
+    assert any(abs(w.z_top_m - 3.0) < 1e-3 for w in res_cross.walls)
+    assert any(abs(w.z_top_m - 5.0) < 1e-3 for w in res_cross.walls)
+
+    # Case 2: Upper wall covers only the first 2 m -> split into capped ~2 m + intact ~6 m at 5 m.
+    w_hi_2m = _make_wall(2, (0.0, 0.0), (2.0, 0.0), thickness_m=0.20, z_bottom_m=3.0, z_top_m=5.5)
+    res_split = resolve_cross_storey_wall_conflicts(
+        _make_graph(0, "L1", (w_lo,), (), (), ()),
+        replace(_make_graph(1, "L2", (w_hi_2m,), (), (), ()), z_floor_median_m=3.0),
+    )
+    assert len(res_split.walls) == 2
+    capped = [w for w in res_split.walls if abs(w.z_top_m - 3.0) < 1e-3]
+    intact = [w for w in res_split.walls if abs(w.z_top_m - 5.0) < 1e-3]
+    assert len(capped) == 1 and len(intact) == 1
+    intact_len = math.hypot(
+        intact[0].p2_xy[0] - intact[0].p1_xy[0], intact[0].p2_xy[1] - intact[0].p1_xy[1]
+    )
+    assert 5.7 <= intact_len <= 6.1
+
+    # Case 3: Lower wall lies inside an upper room void (hole) -> preserved at 5 m.
+    ext = np.array([[-2.0, -3.0], [10.0, -3.0], [10.0, 3.0], [-2.0, 3.0]], dtype=np.float64)
+    hole = np.array([[-1.0, 1.0], [9.0, 1.0], [9.0, -1.0], [-1.0, -1.0]], dtype=np.float64)
+    room_with_void = RoomPolygon(
+        room_id=0,
+        name="Room_Void",
+        exterior_xy=ext,
+        holes_xy=(hole,),
+        area_m2=52.0,
+        perimeter_m=36.0,
+        z_floor_m=3.0,
+        z_ceil_m=5.5,
+        bounding_wall_ids=(),
+        seeded_by_cameras=False,
+        camera_count=0,
+        mean_room_prob=0.95,
+    )
+    res_void = resolve_cross_storey_wall_conflicts(
+        _make_graph(0, "L1", (w_lo,), (), (), ()),
+        replace(_make_graph(1, "L2", (), (), (), (room_with_void,)), z_floor_median_m=3.0),
+    )
+    assert len(res_void.walls) == 1
+    assert abs(res_void.walls[0].z_top_m - 5.0) < 1e-4
+
+
+def test_t5_u11_opening_all_wall_clearance_trim_and_block_rejection() -> None:
+    """Blocked openings are rejected and edge-obstructed openings are trimmed to clear width."""
+    from laserscanverter.geometry.openings_uz import (
+        OpeningConfig,
+        audit_opening_clearances,
+        filter_openings_against_walls,
+    )
+
+    # Host wall along x in [0, 3.0], y=0, thickness 0.20 m.
+    host = _make_wall(0, (0.0, 0.0), (3.0, 0.0), thickness_m=0.20, z_bottom_m=0.0, z_top_m=2.8)
+    # Cross wall fully blocking [0.2, 0.66] (0 mm clear strip).
+    blocker = _make_wall(
+        1, (0.43, -0.5), (0.43, 0.5), thickness_m=0.50, z_bottom_m=0.0, z_top_m=2.8
+    )
+    # Side wall clipping the right 0.18 m of opening [1.50, 2.26] -> leaves ~0.58 m clear.
+    clipper = _make_wall(
+        2, (2.20, -0.5), (2.20, 0.5), thickness_m=0.24, z_bottom_m=0.0, z_top_m=2.8
+    )
+
+    op_blocked = OpeningElement(0, 0, "full_opening", 0.20, 0.66, 0.0, 2.5, 0.7, "jamb_recess", ())
+    op_clipped = OpeningElement(1, 0, "door", 1.50, 2.26, 0.0, 2.1, 0.8, "jamb_recess", ())
+    walls = (host, blocker, clipper)
+
+    rejected: list[dict[str, object]] = []
+    kept = filter_openings_against_walls(
+        (op_blocked, op_clipped), walls, config=OpeningConfig(), rejected_out=rejected
+    )
+    assert len(kept) == 1
+    assert kept[0].kind == "door"
+    assert 0.50 <= (kept[0].u_end_m - kept[0].u_start_m) <= 0.60
+    assert any(r["reason"] == "obstructed_by_adjacent_wall" for r in rejected)
+    audit = audit_opening_clearances(kept, walls)
+    assert len(audit) == 1
+    assert float(audit[0]["occupied_frac"]) <= 0.05
+
+
+def test_t5_u12_room_wall_solid_check_and_stepped_slab_single_assignment(tmp_path: Path) -> None:
+    """Inset rooms overlapping wall solids trigger subtraction; stepped slabs never overlap."""
+    from laserscanverter.export.ifc4_archicad import (
+        _clip_slab_against_claimed,
+        _room_wall_overlap_area,
+        compute_clear_room_geometry,
+    )
+
+    # Room [0,4]x[0,4] with an interior stub wall protruding into the room at x=2, y in [0, 1.5].
+    ring = np.array([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], dtype=np.float64)
+    w_stub = _make_wall(10, (2.0, 0.0), (2.0, 1.5), thickness_m=0.24)
+    room = RoomPolygon(0, "Room_Stub", ring, (), 16.0, 16.0, 0.0, 2.8, (10,), False, 0, 0.95)
+    clear_ext, clear_holes, net_area, _ = compute_clear_room_geometry(room, (w_stub,))
+    assert _room_wall_overlap_area(clear_ext, clear_holes, (w_stub,)) <= 1e-4
+    assert net_area < 16.0 - 0.30
+
+    # Two stepped slab footprints sharing a 0.30 m strip along x=4.0 -> zero shared overlap.
+    s1 = np.array([[0.0, 0.0], [4.15, 0.0], [4.15, 4.0], [0.0, 4.0]], dtype=np.float64)
+    s2 = np.array([[3.85, 0.0], [8.0, 0.0], [8.0, 4.0], [3.85, 4.0]], dtype=np.float64)
+    out1, claimed = _clip_slab_against_claimed(s1, (), [])
+    out2, claimed = _clip_slab_against_claimed(s2, (), claimed)
+    assert len(out1) == 1 and len(out2) == 1
+    from shapely.geometry import Polygon
+
+    p1 = Polygon(out1[0][0].tolist())
+    p2 = Polygon(out2[0][0].tolist())
+    assert p1.intersection(p2).area <= 1e-6

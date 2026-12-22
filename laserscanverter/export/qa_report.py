@@ -854,21 +854,36 @@ def write_qa_report(
         median_support = 0.0
         min_support = 0.0
 
-    from laserscanverter.export.ifc4_archicad import compute_clear_room_geometry
+    from laserscanverter.export.ifc4_archicad import (
+        _room_wall_overlap_area,
+        compute_clear_room_geometry,
+    )
+    from laserscanverter.geometry.openings_uz import audit_opening_clearances
 
     prior_default_count = sum(1 for wall in all_walls if wall.thickness_source == "prior_default")
     high_entropy_count = sum(1 for wall in all_walls if wall.mean_entropy >= 0.45)
     needs_review_count = sum(1 for wall in all_walls if wall_needs_review(wall))
     total_room_area_m2 = float(sum(room.area_m2 for room in all_rooms))
-    room_net_areas: list[tuple[WallTopologyGraph, Any, float]] = []
+    room_net_areas: list[tuple[WallTopologyGraph, Any, float, float]] = []
     for graph in graphs:
         for room in graph.rooms:
-            if room.net_area_m2 is not None:
-                net_a = float(room.net_area_m2)
-            else:
-                _, _, net_a, _ = compute_clear_room_geometry(room, graph.walls)
-            room_net_areas.append((graph, room, net_a))
-    total_room_net_area_m2 = float(sum(net_a for _, _, net_a in room_net_areas))
+            clear_ext, clear_holes, net_calc, _ = compute_clear_room_geometry(room, graph.walls)
+            net_a = float(room.net_area_m2) if room.net_area_m2 is not None else float(net_calc)
+            wall_ov = _room_wall_overlap_area(clear_ext, clear_holes, graph.walls)
+            room_net_areas.append((graph, room, net_a, wall_ov))
+    total_room_net_area_m2 = float(sum(net_a for _, _, net_a, _ in room_net_areas))
+    total_room_wall_overlap_m2 = float(sum(ov for _, _, _, ov in room_net_areas))
+    room_wall_conflict_count = sum(1 for _, _, _, ov in room_net_areas if ov > 0.01)
+
+    opening_clearance_items: list[dict[str, Any]] = []
+    for graph in graphs:
+        for item in audit_opening_clearances(graph.openings, graph.walls):
+            opening_clearance_items.append({"level": graph.label, **item})
+    opening_conflict_items = [
+        item
+        for item in opening_clearance_items
+        if float(item["occupied_frac"]) > 0.05 or float(item["clear_strip_m"]) <= 0.0
+    ]
 
     plot_paths: list[str] = []
     if render_plots:
@@ -917,6 +932,16 @@ def write_qa_report(
             "max_space_area_rel_err": round(validation.max_space_area_rel_err, 6),
             "geometry_errors": list(validation.geometry_errors),
         },
+        "geometry_conflicts": {
+            "opening_clearance_conflict_count": len(opening_conflict_items),
+            "opening_clearance_conflicts": opening_conflict_items,
+            "room_wall_overlap_count": room_wall_conflict_count,
+            "room_wall_overlap_total_m2": round(total_room_wall_overlap_m2, 4),
+        },
+        "coverage": {
+            "status": "unknown_without_reference_grid",
+            "floor_coverage_frac": None,
+        },
         "walls": {
             "count": len(all_walls),
             "measured_count": len(measured_walls),
@@ -937,6 +962,7 @@ def write_qa_report(
         "openings": {
             "count": len(all_openings),
             "by_source": opening_source_counts,
+            "clearance_audit": opening_clearance_items,
         },
         "rooms": {
             "count": len(all_rooms),
@@ -949,12 +975,13 @@ def write_qa_report(
                     "name": room.name,
                     "area_m2": round(room.area_m2, 3),
                     "net_area_m2": round(net_a, 3),
+                    "wall_overlap_m2": round(wall_ov, 4),
                     "perimeter_m": round(room.perimeter_m, 3),
                     "z_floor_m": round(room.z_floor_m, 3),
                     "z_ceil_m": round(room.z_ceil_m, 3),
                     "seeded_by_cameras": room.seeded_by_cameras,
                 }
-                for graph, room, net_a in room_net_areas
+                for graph, room, net_a, wall_ov in room_net_areas
             ],
         },
     }

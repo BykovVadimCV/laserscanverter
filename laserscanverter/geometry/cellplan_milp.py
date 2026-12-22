@@ -2774,6 +2774,26 @@ def align_duplex_perimeter_walls(
     )
 
 
+def _segments_2d_exact_intersect(
+    a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray
+) -> bool:
+    """Exact 2D closed-segment intersection test."""
+    d1 = a1 - a0
+    d2 = b1 - b0
+    denom = float(d1[0] * d2[1] - d1[1] * d2[0])
+    diff = b0 - a0
+    if abs(denom) > 1e-12:
+        t = float(diff[0] * d2[1] - diff[1] * d2[0]) / denom
+        u = float(diff[0] * d1[1] - diff[1] * d1[0]) / denom
+        return -1e-9 <= t <= 1.0 + 1e-9 and -1e-9 <= u <= 1.0 + 1e-9
+    return (
+        _point_to_segment_dist(a0, b0, b1) <= 1e-9
+        or _point_to_segment_dist(a1, b0, b1) <= 1e-9
+        or _point_to_segment_dist(b0, a0, a1) <= 1e-9
+        or _point_to_segment_dist(b1, a0, a1) <= 1e-9
+    )
+
+
 def _segments_2d_footprint_overlap(w_a: WallSegment, w_b: WallSegment, pad_m: float = 0.02) -> bool:
     """Return True if two straight wall 2D footprints intersect."""
     a0 = np.asarray(w_a.p1_xy, dtype=np.float64)
@@ -2788,15 +2808,85 @@ def _segments_2d_footprint_overlap(w_a: WallSegment, w_b: WallSegment, pad_m: fl
         or max(b0[1], b1[1]) + tol < min(a0[1], a1[1])
     ):
         return False
-    for t in np.linspace(0.0, 1.0, 9):
-        pt = a0 + t * (a1 - a0)
-        if _point_to_segment_dist(pt, b0, b1) <= tol:
-            return True
-    for t in np.linspace(0.0, 1.0, 9):
-        pt = b0 + t * (b1 - b0)
-        if _point_to_segment_dist(pt, a0, a1) <= tol:
-            return True
-    return False
+    try:
+        from shapely.geometry import LineString
+
+        pa = LineString([tuple(a0), tuple(a1)]).buffer(
+            0.5 * float(w_a.thickness_m) + 0.5 * pad_m, cap_style="square", join_style="mitre"
+        )
+        pb = LineString([tuple(b0), tuple(b1)]).buffer(
+            0.5 * float(w_b.thickness_m) + 0.5 * pad_m, cap_style="square", join_style="mitre"
+        )
+        return bool(pa.intersects(pb))
+    except ImportError:
+        pass
+    if _segments_2d_exact_intersect(a0, a1, b0, b1):
+        return True
+    return (
+        _point_to_segment_dist(a0, b0, b1) <= tol
+        or _point_to_segment_dist(a1, b0, b1) <= tol
+        or _point_to_segment_dist(b0, a0, a1) <= tol
+        or _point_to_segment_dist(b1, a0, a1) <= tol
+    )
+
+
+def _geom_u_interval(
+    geom: object, origin: np.ndarray, t_vec: np.ndarray, wall_len: float
+) -> tuple[float, float] | None:
+    """Project all coordinates of a Shapely intersection geometry onto a wall axis [0, wall_len]."""
+    pts: list[tuple[float, float]] = []
+
+    def _collect(g: object) -> None:
+        gtype = getattr(g, "geom_type", "")
+        if gtype == "Point":
+            pts.append((float(g.x), float(g.y)))  # type: ignore[attr-defined]
+        elif gtype in ("LineString", "LinearRing"):
+            pts.extend((float(c[0]), float(c[1])) for c in g.coords)  # type: ignore[attr-defined]
+        elif gtype == "Polygon":
+            pts.extend((float(c[0]), float(c[1])) for c in g.exterior.coords)  # type: ignore[attr-defined]
+        elif hasattr(g, "geoms"):
+            for sub in g.geoms:  # type: ignore[attr-defined]
+                _collect(sub)
+
+    _collect(geom)
+    if not pts:
+        return None
+    arr = np.asarray(pts, dtype=np.float64)
+    u_vals = (arr - origin[None, :]) @ t_vec
+    u0 = float(np.clip(np.min(u_vals), 0.0, wall_len))
+    u1 = float(np.clip(np.max(u_vals), 0.0, wall_len))
+    if u1 - u0 <= 1e-4:
+        return None
+    return u0, u1
+
+
+def _wall_span_copy(
+    w_lo: WallSegment,
+    *,
+    wall_id: int,
+    p1_xy: tuple[float, float],
+    p2_xy: tuple[float, float],
+    z_top_m: float,
+) -> WallSegment:
+    return WallSegment(
+        wall_id=wall_id,
+        p1_xy=p1_xy,
+        p2_xy=p2_xy,
+        thickness_m=w_lo.thickness_m,
+        thickness_source=w_lo.thickness_source,
+        z_bottom_m=w_lo.z_bottom_m,
+        z_top_m=z_top_m,
+        is_external=w_lo.is_external,
+        left_face_offset_m=w_lo.left_face_offset_m,
+        right_face_offset_m=w_lo.right_face_offset_m,
+        arc_center_xy=w_lo.arc_center_xy,
+        arc_radius_m=w_lo.arc_radius_m,
+        arc_ccw=w_lo.arc_ccw,
+        source_face_ids=w_lo.source_face_ids,
+        tile_support_frac=w_lo.tile_support_frac,
+        fit_rmse_m=w_lo.fit_rmse_m,
+        mean_entropy=w_lo.mean_entropy,
+    )
 
 
 def resolve_cross_storey_wall_conflicts(
@@ -2804,8 +2894,9 @@ def resolve_cross_storey_wall_conflicts(
     graph_upper: WallTopologyGraph,
     *,
     z_overlap_tol_m: float = 0.05,
+    min_split_span_m: float = 0.15,
 ) -> WallTopologyGraph:
-    """Clamp lower-storey walls where an upper-storey wall or room occupies the same volume."""
+    """Clamp or split lower-storey walls where an upper wall or hole-aware room overlaps them."""
     if not graph_lower.walls or (not graph_upper.walls and not graph_upper.rooms):
         return graph_lower
 
@@ -2823,78 +2914,183 @@ def resolve_cross_storey_wall_conflicts(
     upper_z_candidates.extend(float(r.z_floor_m) for r in graph_upper.rooms)
     upper_z_min = min(upper_z_candidates)
 
+    try:
+        from shapely.geometry import LineString, Polygon
+
+        has_shapely = True
+    except ImportError:
+        has_shapely = False
+
+    upper_wall_polys: list[tuple[WallSegment, object]] = []
+    upper_room_polys: list[tuple[RoomPolygon, object]] = []
+    if has_shapely:
+        for w_hi in graph_upper.walls:
+            if w_hi.arc_radius_m is not None:
+                continue
+            b0 = np.asarray(w_hi.p1_xy, dtype=np.float64)
+            b1 = np.asarray(w_hi.p2_xy, dtype=np.float64)
+            if float(np.hypot(*(b1 - b0))) < 1e-4:
+                continue
+            wp = LineString([tuple(b0), tuple(b1)]).buffer(
+                0.5 * float(w_hi.thickness_m) + 0.01, cap_style="square", join_style="mitre"
+            )
+            if not wp.is_empty:
+                upper_wall_polys.append((w_hi, wp))
+        for r_hi in graph_upper.rooms:
+            if len(r_hi.exterior_xy) < 3:
+                continue
+            rp = Polygon(
+                r_hi.exterior_xy.tolist(),
+                [h.tolist() for h in r_hi.holes_xy if len(h) >= 3],
+            )
+            if not rp.is_valid:
+                rp = rp.buffer(0.0)
+            if not rp.is_empty and rp.area > 1e-4:
+                upper_room_polys.append((r_hi, rp))
+
+    next_wall_id = max((int(w.wall_id) for w in graph_lower.walls), default=-1) + 1
     updated_walls: list[WallSegment] = []
     changed = False
+    did_split = False
+
     for w_lo in graph_lower.walls:
         if w_lo.arc_radius_m is not None or w_lo.z_top_m <= upper_z_min + z_overlap_tol_m:
             updated_walls.append(w_lo)
             continue
 
-        clash_z: float | None = None
-        for w_hi in graph_upper.walls:
-            if w_hi.arc_radius_m is not None:
-                continue
-            if w_hi.z_bottom_m >= w_lo.z_top_m - z_overlap_tol_m:
-                continue
-            if _segments_2d_footprint_overlap(w_lo, w_hi):
-                z_cap = float(w_hi.z_bottom_m)
-                clash_z = z_cap if clash_z is None else min(clash_z, z_cap)
+        a0 = np.asarray(w_lo.p1_xy, dtype=np.float64)
+        a1 = np.asarray(w_lo.p2_xy, dtype=np.float64)
+        axis = a1 - a0
+        wall_len = float(np.hypot(axis[0], axis[1]))
+        if wall_len < 1e-4:
+            updated_walls.append(w_lo)
+            continue
+        t_vec = axis / wall_len
 
-        if clash_z is None and graph_upper.rooms:
-            a0 = np.asarray(w_lo.p1_xy, dtype=np.float64)
-            a1 = np.asarray(w_lo.p2_xy, dtype=np.float64)
-            for room_hi in graph_upper.rooms:
-                if room_hi.z_floor_m >= w_lo.z_top_m - z_overlap_tol_m:
+        intervals: list[tuple[float, float, float]] = []
+        if has_shapely:
+            w_lo_poly = LineString([tuple(a0), tuple(a1)]).buffer(
+                0.5 * float(w_lo.thickness_m) + 0.01, cap_style="square", join_style="mitre"
+            )
+            for w_hi, w_hi_poly in upper_wall_polys:
+                if w_hi.z_bottom_m >= w_lo.z_top_m - z_overlap_tol_m:
                     continue
-                if any(
-                    _point_in_polygon(
-                        float(a0[0] + t * (a1[0] - a0[0])),
-                        float(a0[1] + t * (a1[1] - a0[1])),
-                        room_hi.exterior_xy,
-                    )
-                    for t in (0.15, 0.50, 0.85)
+                if w_lo_poly.intersects(w_hi_poly):
+                    inter = w_lo_poly.intersection(w_hi_poly)
+                    span = _geom_u_interval(inter, a0, t_vec, wall_len)
+                    if span is not None:
+                        intervals.append((span[0], span[1], float(w_hi.z_bottom_m)))
+            for r_hi, r_hi_poly in upper_room_polys:
+                if r_hi.z_floor_m >= w_lo.z_top_m - z_overlap_tol_m:
+                    continue
+                if w_lo_poly.intersects(r_hi_poly):
+                    inter = w_lo_poly.intersection(r_hi_poly)
+                    if getattr(inter, "area", 0.0) <= 1e-5:
+                        continue
+                    span = _geom_u_interval(inter, a0, t_vec, wall_len)
+                    if span is not None:
+                        intervals.append((span[0], span[1], float(r_hi.z_floor_m)))
+        else:
+            clash_z: float | None = None
+            for w_hi in graph_upper.walls:
+                if (
+                    w_hi.arc_radius_m is not None
+                    or w_hi.z_bottom_m >= w_lo.z_top_m - z_overlap_tol_m
                 ):
-                    z_cap = float(room_hi.z_floor_m)
+                    continue
+                if _segments_2d_footprint_overlap(w_lo, w_hi):
+                    z_cap = float(w_hi.z_bottom_m)
                     clash_z = z_cap if clash_z is None else min(clash_z, z_cap)
+            if clash_z is not None:
+                intervals.append((0.0, wall_len, clash_z))
 
-        if clash_z is not None and clash_z < w_lo.z_top_m - 1e-4:
-            new_top = max(float(w_lo.z_bottom_m) + 0.25, clash_z)
+        if not intervals:
+            updated_walls.append(w_lo)
+            continue
+
+        cuts = sorted({0.0, wall_len} | {u for u0, u1, _ in intervals for u in (u0, u1)})
+        raw_spans: list[tuple[float, float, float]] = []
+        for c0, c1 in zip(cuts[:-1], cuts[1:], strict=False):
+            if c1 - c0 <= 1e-4:
+                continue
+            mid = 0.5 * (c0 + c1)
+            z_lim = float(w_lo.z_top_m)
+            for u0, u1, z_cap in intervals:
+                if u0 - 1e-6 <= mid <= u1 + 1e-6:
+                    z_lim = min(z_lim, max(float(w_lo.z_bottom_m) + 0.25, z_cap))
+            if raw_spans and abs(raw_spans[-1][2] - z_lim) <= 1e-4:
+                raw_spans[-1] = (raw_spans[-1][0], c1, raw_spans[-1][2])
+            else:
+                raw_spans.append((c0, c1, z_lim))
+
+        merged_spans = list(raw_spans)
+        idx_s = 0
+        while len(merged_spans) > 1 and idx_s < len(merged_spans):
+            s0, s1, sz = merged_spans[idx_s]
+            if (s1 - s0) < min_split_span_m:
+                if idx_s > 0:
+                    p0, _, pz = merged_spans[idx_s - 1]
+                    merged_spans[idx_s - 1] = (p0, s1, min(pz, sz))
+                    merged_spans.pop(idx_s)
+                    continue
+                _, n1, nz = merged_spans[idx_s + 1]
+                merged_spans[idx_s + 1] = (s0, n1, min(nz, sz))
+                merged_spans.pop(idx_s)
+                continue
+            idx_s += 1
+
+        if len(merged_spans) == 1:
+            new_top = merged_spans[0][2]
             if new_top < w_lo.z_top_m - 1e-4:
                 changed = True
                 updated_walls.append(
-                    WallSegment(
+                    _wall_span_copy(
+                        w_lo,
                         wall_id=w_lo.wall_id,
                         p1_xy=w_lo.p1_xy,
                         p2_xy=w_lo.p2_xy,
-                        thickness_m=w_lo.thickness_m,
-                        thickness_source=w_lo.thickness_source,
-                        z_bottom_m=w_lo.z_bottom_m,
                         z_top_m=new_top,
-                        is_external=w_lo.is_external,
-                        left_face_offset_m=w_lo.left_face_offset_m,
-                        right_face_offset_m=w_lo.right_face_offset_m,
-                        arc_center_xy=w_lo.arc_center_xy,
-                        arc_radius_m=w_lo.arc_radius_m,
-                        arc_ccw=w_lo.arc_ccw,
-                        source_face_ids=w_lo.source_face_ids,
-                        tile_support_frac=w_lo.tile_support_frac,
-                        fit_rmse_m=w_lo.fit_rmse_m,
-                        mean_entropy=w_lo.mean_entropy,
                     )
                 )
-                continue
-        updated_walls.append(w_lo)
+            else:
+                updated_walls.append(w_lo)
+        else:
+            changed = True
+            did_split = True
+            longest_idx = max(
+                range(len(merged_spans)), key=lambda i: merged_spans[i][1] - merged_spans[i][0]
+            )
+            for sp_i, (s0, s1, sz) in enumerate(merged_spans):
+                q1 = a0 + s0 * t_vec
+                q2 = a0 + s1 * t_vec
+                wid = w_lo.wall_id if sp_i == longest_idx else next_wall_id
+                if sp_i != longest_idx:
+                    next_wall_id += 1
+                updated_walls.append(
+                    _wall_span_copy(
+                        w_lo,
+                        wall_id=wid,
+                        p1_xy=(float(q1[0]), float(q1[1])),
+                        p2_xy=(float(q2[0]), float(q2[1])),
+                        z_top_m=sz,
+                    )
+                )
 
     if not changed:
         return graph_lower
 
+    new_junctions = (
+        _classify_wall_junctions(updated_walls, join_tol_m=0.05)
+        if did_split
+        else graph_lower.junctions
+    )
     return WallTopologyGraph(
         schema_version=graph_lower.schema_version,
         level_id=graph_lower.level_id,
         label=graph_lower.label,
         local_origin_shift=graph_lower.local_origin_shift,
         walls=tuple(updated_walls),
-        junctions=graph_lower.junctions,
+        junctions=new_junctions,
         openings=graph_lower.openings,
         rooms=graph_lower.rooms,
         face_candidates=graph_lower.face_candidates,

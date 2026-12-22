@@ -282,9 +282,105 @@ def _clip_room_by_wall_footprints(
     return clear_ext, tuple(clear_holes), net_area, net_perim
 
 
+def _room_wall_overlap_area(
+    ext_ccw: np.ndarray,
+    holes_cw: tuple[np.ndarray, ...],
+    walls: tuple[WallSegment, ...],
+) -> float:
+    """Return total 2D overlap area (m²) between a room polygon and same-storey straight walls."""
+    try:
+        from shapely.geometry import LineString, Polygon
+        from shapely.ops import unary_union
+    except ImportError:
+        return 0.0
+
+    room_poly = Polygon(ext_ccw.tolist(), [h.tolist() for h in holes_cw])
+    if not room_poly.is_valid:
+        room_poly = room_poly.buffer(0.0)
+    if room_poly.is_empty or room_poly.area <= 1e-6:
+        return 0.0
+
+    wall_boxes = []
+    for w in walls:
+        if w.arc_radius_m is not None:
+            continue
+        p1 = np.asarray(w.p1_xy, dtype=np.float64)
+        p2 = np.asarray(w.p2_xy, dtype=np.float64)
+        if float(np.hypot(*(p2 - p1))) < 1e-4 or float(w.thickness_m) <= 1e-4:
+            continue
+        wb = LineString([tuple(p1), tuple(p2)]).buffer(
+            0.5 * float(w.thickness_m), cap_style="square", join_style="mitre"
+        )
+        if not wb.is_empty and wb.intersects(room_poly):
+            wall_boxes.append(wb)
+    if not wall_boxes:
+        return 0.0
+    return float(room_poly.intersection(unary_union(wall_boxes)).area)
+
+
+def _clip_slab_against_claimed(
+    ext_ccw: np.ndarray,
+    holes_cw: tuple[np.ndarray, ...],
+    claimed_polys: list[object],
+    min_area_m2: float = 0.05,
+) -> tuple[list[tuple[np.ndarray, tuple[np.ndarray, ...]]], list[object]]:
+    """Subtract already-assigned stepped slab footprints so shared walls are assigned once."""
+    try:
+        from shapely.geometry import Polygon
+        from shapely.ops import unary_union
+    except ImportError:
+        return [(ext_ccw, holes_cw)], claimed_polys
+
+    poly = Polygon(ext_ccw.tolist(), [h.tolist() for h in holes_cw])
+    if not poly.is_valid:
+        poly = poly.buffer(0.0)
+    if poly.is_empty or poly.area < min_area_m2:
+        return [], claimed_polys
+
+    if claimed_polys:
+        diff = poly.difference(unary_union(claimed_polys))
+    else:
+        diff = poly
+
+    if diff.is_empty:
+        return [], claimed_polys
+
+    geoms = []
+    if diff.geom_type == "Polygon":
+        geoms = [diff]
+    elif diff.geom_type in ("MultiPolygon", "GeometryCollection"):
+        geoms = [g for g in diff.geoms if g.geom_type == "Polygon"]
+
+    out_polys: list[tuple[np.ndarray, tuple[np.ndarray, ...]]] = []
+    new_claimed = list(claimed_polys)
+    for g in geoms:
+        if not g.is_valid:
+            g = g.buffer(0.0)
+        if g.is_empty or g.area < min_area_m2 or g.geom_type != "Polygon":
+            continue
+        ec = np.asarray(g.exterior.coords, dtype=np.float64)
+        if len(ec) >= 2 and np.allclose(ec[0], ec[-1], atol=1e-9):
+            ec = ec[:-1]
+        if len(ec) < 3:
+            continue
+        ext_ring = _orient_ring(ec, ccw=True)
+        h_list: list[np.ndarray] = []
+        for interior in g.interiors:
+            hc = np.asarray(interior.coords, dtype=np.float64)
+            if len(hc) >= 2 and np.allclose(hc[0], hc[-1], atol=1e-9):
+                hc = hc[:-1]
+            if len(hc) >= 3:
+                h_list.append(_orient_ring(hc, ccw=False))
+        out_polys.append((ext_ring, tuple(h_list)))
+        new_claimed.append(g)
+    return out_polys, new_claimed
+
+
 def compute_clear_room_geometry(
     room: RoomPolygon,
     walls: tuple[WallSegment, ...],
+    *,
+    max_wall_overlap_m2: float = 0.005,
 ) -> tuple[np.ndarray, tuple[np.ndarray, ...], float, float]:
     """Compute wall-face-clipped clear interior polygon and (net_area_m2, net_perimeter_m)."""
     ext_ccw = _orient_ring(room.exterior_xy, ccw=True)
@@ -300,7 +396,8 @@ def compute_clear_room_geometry(
         net_area = abs(_signed_area_2d(clear_ext)) - sum(
             abs(_signed_area_2d(h)) for h in clear_holes
         )
-        if 1e-4 < net_area <= gross_area + 1e-4:
+        overlap_m2 = _room_wall_overlap_area(clear_ext, tuple(clear_holes), walls)
+        if 1e-4 < net_area <= gross_area + 1e-4 and overlap_m2 <= max_wall_overlap_m2:
             net_perim = float(
                 np.sum(
                     np.hypot(
@@ -311,7 +408,7 @@ def compute_clear_room_geometry(
             )
             return clear_ext, tuple(clear_holes), float(net_area), net_perim
 
-    # Local wall-footprint subtraction handles narrow recesses, pilasters, and shallow corners.
+    # Local wall-footprint subtraction handles narrow recesses, pilasters, and wall-solid overlaps.
     clipped = _clip_room_by_wall_footprints(ext_ccw, holes_cw, walls)
     if clipped is not None and 1e-4 < clipped[2] <= gross_area + 1e-4:
         return clipped
@@ -1270,6 +1367,7 @@ def export_ifc4_archicad(
         emitted_floor_slabs: list[tuple[Any, np.ndarray]] = []
 
         if clusters:
+            claimed_floor_polys: list[object] = []
             for c_idx, (z_floor_m, cluster_rooms) in enumerate(clusters):
                 wall_ids: set[int] = set()
                 for room in cluster_rooms:
@@ -1277,7 +1375,13 @@ def export_ifc4_archicad(
                 cluster_walls = [wall_by_id[wid] for wid in wall_ids if wid in wall_by_id]
                 if not cluster_walls:
                     cluster_walls = list(graph.walls)
-                slab_polys = _build_slab_polygons(cluster_rooms, cluster_walls)
+                raw_slab_polys = _build_slab_polygons(cluster_rooms, cluster_walls)
+                slab_polys: list[tuple[np.ndarray, tuple[np.ndarray, ...]]] = []
+                for ext_raw, holes_raw in raw_slab_polys:
+                    clipped_list, claimed_floor_polys = _clip_slab_against_claimed(
+                        ext_raw, holes_raw, claimed_floor_polys
+                    )
+                    slab_polys.extend(clipped_list)
                 for p_idx, (ext_ccw, courtyard_holes) in enumerate(slab_polys):
                     slab_el = api["root"].create_entity(
                         ifc_file,

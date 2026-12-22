@@ -49,6 +49,9 @@ class OpeningConfig:
     ext_window_min_width_m: float = 0.55
     ext_window_recess_min_m: float = 0.08
     ext_window_phys_conf: float = 0.60
+    min_host_tile_support_frac: float = 0.05
+    max_opening_obstruction_frac: float = 0.05
+    opening_clearance_z_fractions: tuple[float, ...] = (0.20, 0.50, 0.80)
 
 
 def _in_interior_hull(xy: np.ndarray, envelope: LevelEnvelope) -> np.ndarray:
@@ -870,6 +873,25 @@ def extract_wall_openings(
             ):
                 continue
 
+            # Inferred connectors with zero face support need independent jamb evidence.
+            is_inferred_connector = (
+                len(cw.wall.source_face_ids) == 0
+                and float(cw.wall.tile_support_frac) < cfg.min_host_tile_support_frac
+            )
+            if is_inferred_connector and source != "jamb_recess":
+                if rejected_out is not None:
+                    rejected_out.append(
+                        {
+                            "host_wall_id": int(cw.wall.wall_id),
+                            "reason": "inferred_connector_without_jamb_evidence",
+                            "u_start_m": round(float(u_start), 3),
+                            "u_end_m": round(float(u_end), 3),
+                            "width_m": round(float(u_end - u_start), 3),
+                            "height_m": round(open_h, 3),
+                        }
+                    )
+                continue
+
             elem = OpeningElement(
                 opening_id=len(openings) + len(wall_emitted),
                 host_wall_id=cw.wall.wall_id,
@@ -886,4 +908,222 @@ def extract_wall_openings(
 
         openings.extend(wall_emitted)
 
-    return tuple(openings)
+    all_walls = tuple(cw.wall for cw in profiler._compiled)
+    return filter_openings_against_walls(
+        tuple(openings),
+        all_walls,
+        config=cfg,
+        rejected_out=rejected_out,
+    )
+
+
+def _wall_footprint_polygon(wall: WallSegment) -> object | None:
+    """Build a Shapely 2D square-capped footprint polygon for a straight wall."""
+    if wall.arc_radius_m is not None:
+        return None
+    try:
+        from shapely.geometry import LineString
+    except ImportError:
+        return None
+    p1 = np.asarray(wall.p1_xy, dtype=np.float64)
+    p2 = np.asarray(wall.p2_xy, dtype=np.float64)
+    if float(np.hypot(*(p2 - p1))) < 1e-4 or float(wall.thickness_m) <= 1e-4:
+        return None
+    return LineString([tuple(p1), tuple(p2)]).buffer(
+        0.5 * float(wall.thickness_m), cap_style="square", join_style="mitre"
+    )
+
+
+def _opening_clearance_metrics(
+    opening: OpeningElement,
+    host_wall: WallSegment,
+    other_walls: Sequence[WallSegment],
+    z_fractions: Sequence[float] = (0.20, 0.50, 0.80),
+) -> tuple[float, float, float, float, float]:
+    """Compute (occupied_frac, clear_strip_m, u_clear_start, u_clear_end, nominal_width_m)."""
+    nominal_w = float(opening.u_end_m - opening.u_start_m)
+    if host_wall.arc_radius_m is not None or nominal_w <= 1e-4:
+        return 0.0, nominal_w, float(opening.u_start_m), float(opening.u_end_m), nominal_w
+    try:
+        from shapely.geometry import LineString, Polygon
+        from shapely.ops import unary_union
+    except ImportError:
+        return 0.0, nominal_w, float(opening.u_start_m), float(opening.u_end_m), nominal_w
+
+    p1 = np.asarray(host_wall.p1_xy, dtype=np.float64)
+    p2 = np.asarray(host_wall.p2_xy, dtype=np.float64)
+    axis = p2 - p1
+    wall_len = float(np.hypot(axis[0], axis[1]))
+    if wall_len < 1e-6:
+        return 0.0, nominal_w, float(opening.u_start_m), float(opening.u_end_m), nominal_w
+    t_vec = axis / wall_len
+    n_vec = np.array([-t_vec[1], t_vec[0]], dtype=np.float64)
+    half_t = 0.5 * float(host_wall.thickness_m)
+
+    c0 = p1 + opening.u_start_m * t_vec - half_t * n_vec
+    c1 = p1 + opening.u_end_m * t_vec - half_t * n_vec
+    c2 = p1 + opening.u_end_m * t_vec + half_t * n_vec
+    c3 = p1 + opening.u_start_m * t_vec + half_t * n_vec
+    open_poly = Polygon([tuple(c0), tuple(c1), tuple(c2), tuple(c3)])
+    if open_poly.is_empty or open_poly.area <= 1e-6:
+        return 0.0, nominal_w, float(opening.u_start_m), float(opening.u_end_m), nominal_w
+
+    open_h = float(opening.z_head_m - opening.z_sill_m)
+    z_levels = [float(opening.z_sill_m) + float(f) * open_h for f in z_fractions]
+
+    obstructing_polys = []
+    for w_other in other_walls:
+        if w_other.wall_id == host_wall.wall_id or w_other.arc_radius_m is not None:
+            continue
+        if not any(w_other.z_bottom_m < z_t < w_other.z_top_m for z_t in z_levels):
+            continue
+        wp = _wall_footprint_polygon(w_other)
+        if wp is not None and not wp.is_empty and wp.intersects(open_poly):
+            obstructing_polys.append(wp)
+
+    if not obstructing_polys:
+        return 0.0, nominal_w, float(opening.u_start_m), float(opening.u_end_m), nominal_w
+
+    obst_union = unary_union(obstructing_polys)
+    inter = open_poly.intersection(obst_union)
+    occupied_frac = float(inter.area / max(open_poly.area, 1e-9))
+
+    step_m = 0.01
+    n_steps = max(2, int(math.ceil(nominal_w / step_m)))
+    u_edges = np.linspace(float(opening.u_start_m), float(opening.u_end_m), n_steps + 1)
+    u_mids = 0.5 * (u_edges[:-1] + u_edges[1:])
+    clear_mask = np.ones(n_steps, dtype=bool)
+    for i, u_m in enumerate(u_mids):
+        q_a = p1 + float(u_m) * t_vec - (half_t - 1e-4) * n_vec
+        q_b = p1 + float(u_m) * t_vec + (half_t - 1e-4) * n_vec
+        if LineString([tuple(q_a), tuple(q_b)]).intersects(obst_union):
+            clear_mask[i] = False
+
+    best_len = 0.0
+    best_u0 = float(opening.u_start_m)
+    best_u1 = float(opening.u_start_m)
+    run_start: int | None = None
+    for i in range(n_steps + 1):
+        is_ok = i < n_steps and bool(clear_mask[i])
+        if is_ok and run_start is None:
+            run_start = i
+        elif (not is_ok) and run_start is not None:
+            u0 = float(u_edges[run_start])
+            u1 = float(u_edges[i])
+            if (u1 - u0) > best_len:
+                best_len = u1 - u0
+                best_u0 = u0
+                best_u1 = u1
+            run_start = None
+
+    return occupied_frac, best_len, best_u0, best_u1, nominal_w
+
+
+def audit_opening_clearances(
+    openings: Sequence[OpeningElement],
+    walls: Sequence[WallSegment],
+    *,
+    z_fractions: Sequence[float] = (0.20, 0.50, 0.80),
+) -> list[dict[str, float | int | str]]:
+    """Audit each opening's footprint against every other wall and report lost width."""
+    wall_by_id = {w.wall_id: w for w in walls}
+    results: list[dict[str, float | int | str]] = []
+    for op in openings:
+        host = wall_by_id.get(op.host_wall_id)
+        if host is None:
+            continue
+        occ, clear_w, u0, u1, nom_w = _opening_clearance_metrics(
+            op, host, walls, z_fractions=z_fractions
+        )
+        lost_left = max(0.0, u0 - float(op.u_start_m)) if clear_w > 0.0 else nom_w
+        lost_right = max(0.0, float(op.u_end_m) - u1) if clear_w > 0.0 else nom_w
+        results.append(
+            {
+                "opening_id": int(op.opening_id),
+                "host_wall_id": int(op.host_wall_id),
+                "kind": str(op.kind),
+                "nominal_width_m": round(nom_w, 4),
+                "clear_strip_m": round(clear_w, 4),
+                "occupied_frac": round(occ, 4),
+                "lost_left_m": round(lost_left, 4),
+                "lost_right_m": round(lost_right, 4),
+            }
+        )
+    return results
+
+
+def filter_openings_against_walls(
+    openings: Sequence[OpeningElement],
+    walls: Sequence[WallSegment],
+    *,
+    config: OpeningConfig | None = None,
+    rejected_out: list[dict[str, object]] | None = None,
+) -> tuple[OpeningElement, ...]:
+    """Trim or reject openings obstructed by neighboring walls beyond the limit."""
+    if not openings or not walls:
+        return tuple(openings)
+    cfg = config if config is not None else OpeningConfig()
+    wall_by_id = {w.wall_id: w for w in walls}
+    kept: list[OpeningElement] = []
+
+    for op in openings:
+        host = wall_by_id.get(op.host_wall_id)
+        if host is None or host.arc_radius_m is not None:
+            kept.append(op)
+            continue
+        occ, clear_w, u0, u1, nom_w = _opening_clearance_metrics(
+            op, host, walls, z_fractions=cfg.opening_clearance_z_fractions
+        )
+        if occ <= cfg.max_opening_obstruction_frac and clear_w >= cfg.min_open_width_m:
+            kept.append(op)
+            continue
+
+        min_w = cfg.ext_window_min_width_m if op.kind == "window" else cfg.min_open_width_m
+        if clear_w >= min_w:
+            trimmed = OpeningElement(
+                opening_id=len(kept),
+                host_wall_id=op.host_wall_id,
+                kind=op.kind,
+                u_start_m=u0,
+                u_end_m=u1,
+                z_sill_m=op.z_sill_m,
+                z_head_m=op.z_head_m,
+                confidence=op.confidence,
+                source=op.source,
+                panorama_image_ids=op.panorama_image_ids,
+            )
+            occ_t, clear_t, _, _, _ = _opening_clearance_metrics(
+                trimmed, host, walls, z_fractions=cfg.opening_clearance_z_fractions
+            )
+            if occ_t <= cfg.max_opening_obstruction_frac and clear_t >= min_w:
+                kept.append(trimmed)
+                continue
+
+        if rejected_out is not None:
+            rejected_out.append(
+                {
+                    "host_wall_id": int(op.host_wall_id),
+                    "reason": "obstructed_by_adjacent_wall",
+                    "u_start_m": round(float(op.u_start_m), 3),
+                    "u_end_m": round(float(op.u_end_m), 3),
+                    "nominal_width_m": round(nom_w, 3),
+                    "clear_strip_m": round(clear_w, 3),
+                    "occupied_frac": round(occ, 4),
+                }
+            )
+
+    return tuple(
+        OpeningElement(
+            opening_id=idx,
+            host_wall_id=op.host_wall_id,
+            kind=op.kind,
+            u_start_m=op.u_start_m,
+            u_end_m=op.u_end_m,
+            z_sill_m=op.z_sill_m,
+            z_head_m=op.z_head_m,
+            confidence=op.confidence,
+            source=op.source,
+            panorama_image_ids=op.panorama_image_ids,
+        )
+        for idx, op in enumerate(kept)
+    )
