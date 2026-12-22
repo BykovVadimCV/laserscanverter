@@ -65,6 +65,7 @@ class CellPlanConfig:
     small_cell_area_m2: float = 1.5
     small_cell_min_seen_frac: float = 0.30
     min_room_area_m2: float = 0.95
+    min_room_inscribed_diam_m: float = 0.35
     sliver_merge_max_hysac_cov: float = 0.55
     unified_anchor_min_area_m2: float = 1.5
     unified_anchor_min_seen_frac: float = 0.70
@@ -1408,6 +1409,7 @@ def _cleanup_sliver_components(
         comp_of = np.full(n_c, -1, dtype=np.int32)
         comps: list[list[int]] = []
         comp_areas: list[float] = []
+        comp_diams: list[float] = []
         for cid in range(n_c):
             if not cells_on[cid] or comp_of[cid] >= 0:
                 continue
@@ -1424,17 +1426,30 @@ def _cleanup_sliver_components(
                         stack.append(nb)
             comps.append(members)
             comp_areas.append(float(sum(arrangement.cells[m].area_m2 for m in members)))
+            comp_diams.append(_component_inscribed_diam_m(members, arrangement))
+
+        comp_valid = [
+            (
+                comp_areas[i] >= config.min_room_area_m2
+                and comp_diams[i] >= config.min_room_inscribed_diam_m
+            )
+            for i in range(len(comps))
+        ]
 
         changed = False
         for comp_id, members in enumerate(comps):
-            if comp_areas[comp_id] >= config.min_room_area_m2:
+            if comp_valid[comp_id]:
                 continue
             has_cam = any(
                 _point_in_polygon(float(cam[0]), float(cam[1]), arrangement.cells[m].polygon_xy)
                 for m in members
                 for cam in cam_xy
             )
-            if has_cam and comp_areas[comp_id] >= config.min_camera_cell_area_m2:
+            if (
+                has_cam
+                and comp_areas[comp_id] >= config.min_camera_cell_area_m2
+                and comp_diams[comp_id] >= config.min_room_inscribed_diam_m
+            ):
                 continue
 
             shared_by_nb: dict[int, list[tuple[int, float]]] = defaultdict(list)
@@ -1449,7 +1464,7 @@ def _cleanup_sliver_components(
                     nb_id = c_l
                 else:
                     continue
-                if comp_areas[nb_id] >= config.min_room_area_m2:
+                if comp_valid[nb_id]:
                     shared_by_nb[nb_id].append((edge.edge_id, edge.length_m))
 
             merge_cands: list[tuple[float, float, int]] = []
@@ -1482,6 +1497,49 @@ def _cleanup_sliver_components(
             break
 
     return cells_on, edges_on
+
+
+def _component_inscribed_diam_m(
+    members: Sequence[int],
+    arrangement: PlanarArrangement,
+) -> float:
+    """Compute maximum inscribed circle diameter (m) of a connected component of cells."""
+    try:
+        from shapely import maximum_inscribed_circle
+        from shapely.geometry import Polygon as ShapelyPolygon
+        from shapely.ops import unary_union
+
+        polys = []
+        for m in members:
+            pts = arrangement.cells[m].polygon_xy
+            if len(pts) >= 3:
+                poly = ShapelyPolygon(pts)
+                if not poly.is_valid:
+                    poly = poly.buffer(0.0)
+                if not poly.is_empty and poly.area > 1e-6:
+                    polys.append(poly)
+        if not polys:
+            return 0.0
+        merged = unary_union(polys)
+        if merged.is_empty:
+            return 0.0
+        parts = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+        best_r = 0.0
+        for part in parts:
+            if getattr(part, "geom_type", "") == "Polygon" and part.area > 1e-6:
+                line = maximum_inscribed_circle(part, tolerance=0.01)
+                if line is not None and not line.is_empty:
+                    best_r = max(best_r, float(line.length))
+        return 2.0 * best_r
+    except Exception:
+        tot_area = sum(float(arrangement.cells[m].area_m2) for m in members)
+        tot_perim = 0.0
+        for m in members:
+            pts = arrangement.cells[m].polygon_xy
+            if len(pts) >= 3:
+                diffs = np.roll(pts, -1, axis=0) - pts
+                tot_perim += float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+        return (2.0 * tot_area / tot_perim) if tot_perim > 1e-9 else 0.0
 
 
 def _map_edges_to_split_walls(

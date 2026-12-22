@@ -376,13 +376,24 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             _record_stage_peak(stage_peaks, "tier2_preprocess", started_here)
 
             if config.debug_dir is not None:
+                origin_shift_arr = np.asarray(
+                    manifest.coord_frame.local_origin_shift, dtype=np.float64
+                )
                 for env in envelopes:
                     np.savez_compressed(
                         config.debug_dir / f"level_{env.level_id}_envelope.npz",
                         z_floor_grid=env.z_floor_grid,
                         z_ceil_grid=env.z_ceil_grid,
+                        z_floor_observed_mask=env.z_floor_observed_mask,
+                        z_ceil_observed_mask=env.z_ceil_observed_mask,
                         interior_hull_mask=env.interior_hull_mask,
                         bev_context_mask=env.bev_context_mask,
+                        hf_origin_xy=np.asarray(env.hf_origin_xy, dtype=np.float64),
+                        hf_cell_m=np.float64(env.hf_cell_m),
+                        hull_origin_xy=np.asarray(env.hull_origin_xy, dtype=np.float64),
+                        hull_cell_m=np.float64(env.hull_cell_m),
+                        z_bounds_m=np.asarray(env.z_bounds_m, dtype=np.float64),
+                        local_origin_shift=origin_shift_arr,
                     )
 
             # Tier 3: BEV Rasterization & Neural Inference
@@ -417,6 +428,11 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                         sem=bundle.sem,
                         entropy=bundle.entropy,
                         seen_mask=bundle.seen_mask,
+                        origin_xy=np.asarray(bundle.origin_xy, dtype=np.float64),
+                        pixel_m=np.float64(bundle.pixel_m),
+                        local_origin_shift=np.asarray(
+                            manifest.coord_frame.local_origin_shift, dtype=np.float64
+                        ),
                     )
             del model
             _record_stage_peak(stage_peaks, "tier3_perception", started_here)
@@ -505,6 +521,7 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
                     )
 
             stair_voids_by_level = _extract_stairwell_voids(bev_bundles)
+            coverage_by_level = _compute_observed_floor_coverage(envelopes, final_graphs)
             _record_stage_peak(stage_peaks, "tier4_geometry", started_here)
 
         # Explicitly free Tier 2/3 large arrays before Tier 5 IFC authoring
@@ -547,8 +564,63 @@ def run_pipeline(config: PipelineConfig) -> ParametricBIMArtifact:
             stage_python_alloc_mb=tuple(stage_peaks),
             provenance=_collect_provenance(config),
             opening_mutations=all_opening_mutations,
+            coverage_by_level=coverage_by_level,
         )
         return artifact
     finally:
         if started_here and tracemalloc.is_tracing():
             tracemalloc.stop()
+
+
+def _compute_observed_floor_coverage(
+    envelopes: list[Any],
+    graphs: list[WallTopologyGraph],
+) -> list[dict[str, object]]:
+    """Measure fraction of observed floor cells covered by reconstructed room polygons."""
+    from shapely import contains_xy
+    from shapely.geometry import Polygon as ShapelyPolygon
+    from shapely.ops import unary_union
+
+    results: list[dict[str, object]] = []
+    for env, graph in zip(envelopes, graphs, strict=True):
+        lbl = graph.label or f"L{graph.level_id + 1}"
+        if np.any(env.z_floor_observed_mask):
+            obs_mask = env.z_floor_observed_mask
+            ox, oy = float(env.hf_origin_xy[0]), float(env.hf_origin_xy[1])
+            cell_m = float(env.hf_cell_m)
+        else:
+            obs_mask = env.interior_hull_mask
+            ox, oy = float(env.hull_origin_xy[0]), float(env.hull_origin_xy[1])
+            cell_m = float(env.hull_cell_m)
+        obs_rc = np.argwhere(obs_mask)
+        obs_cells = int(len(obs_rc))
+        cov_cells = 0
+        if obs_cells > 0 and graph.rooms:
+            room_polys = []
+            for room in graph.rooms:
+                if len(room.exterior_xy) < 3:
+                    continue
+                holes = [h for h in room.holes_xy if len(h) >= 3]
+                poly = ShapelyPolygon(room.exterior_xy, holes)
+                if not poly.is_valid:
+                    poly = poly.buffer(0.0)
+                if not poly.is_empty and poly.area > 1e-6:
+                    room_polys.append(poly)
+            if room_polys:
+                merged = unary_union(room_polys)
+                xs = ox + (obs_rc[:, 1].astype(np.float64) + 0.5) * cell_m
+                ys = oy + (obs_rc[:, 0].astype(np.float64) + 0.5) * cell_m
+                inside = contains_xy(merged, xs, ys)
+                cov_cells = int(np.count_nonzero(inside))
+        cell_area = cell_m * cell_m
+        results.append(
+            {
+                "level": lbl,
+                "observed_hull_cells": obs_cells,
+                "covered_hull_cells": cov_cells,
+                "observed_area_m2": round(obs_cells * cell_area, 3),
+                "covered_area_m2": round(cov_cells * cell_area, 3),
+                "floor_coverage_frac": round(cov_cells / obs_cells, 4) if obs_cells > 0 else 0.0,
+            }
+        )
+    return results

@@ -296,7 +296,7 @@ def _run_roundtrip_geometry_audit(
     # Map expected objects by (storey_name, id/name)
     wall_by_key: dict[tuple[str, int], WallSegment] = {}
     opening_by_key: dict[tuple[str, int], OpeningElement] = {}
-    room_by_key: dict[tuple[str, str], list[float]] = {}
+    room_by_key: dict[tuple[str, str], list[tuple[float, np.ndarray, tuple[np.ndarray, ...]]]] = {}
     for graph in graphs:
         storey_label = graph.label or f"L{graph.level_id + 1}"
         for wall in graph.walls:
@@ -313,8 +313,10 @@ def _run_roundtrip_geometry_audit(
             opening_by_key[o_key] = op
         for room in graph.rooms:
             room_name = room.name or f"Room_{graph.level_id}_{room.room_id}"
-            _, _, net_area_m2, _ = compute_clear_room_geometry(room, graph.walls)
-            room_by_key.setdefault((storey_label, room_name), []).append(float(net_area_m2))
+            clear_ext, clear_holes, net_area_m2, _ = compute_clear_room_geometry(room, graph.walls)
+            room_by_key.setdefault((storey_label, room_name), []).append(
+                (float(net_area_m2), clear_ext, clear_holes)
+            )
 
     axis_world_by_ifc_id: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     seen_walls: set[tuple[str, int]] = set()
@@ -484,6 +486,9 @@ def _run_roundtrip_geometry_audit(
             op_mat = np.asarray(
                 util_placement.get_local_placement(opening_el.ObjectPlacement), dtype=np.float64
             )
+            host_mat = np.asarray(
+                util_placement.get_local_placement(host.ObjectPlacement), dtype=np.float64
+            )
             got_sill_z = float(op_mat[2, 3])
             got_head_z = got_sill_z + height_z
             exp_w = float(exp_op.u_end_m - exp_op.u_start_m)
@@ -501,6 +506,21 @@ def _run_roundtrip_geometry_audit(
                     f"Opening {opening_el.Name}: head Z {got_head_z:.4f} m != expected "
                     f"{exp_op.z_head_m:.4f} m"
                 )
+            if wall_seg is not None and wall_seg.arc_radius_m is None:
+                rel_mat = np.linalg.inv(host_mat) @ op_mat
+                got_u_start = float(rel_mat[0, 3]) + min(xs)
+                got_u_end = float(rel_mat[0, 3]) + max(xs)
+                got_v_mid = float(rel_mat[1, 3]) + 0.5 * (min(ys) + max(ys))
+                if (
+                    abs(got_u_start - float(exp_op.u_start_m)) > WALL_AXIS_TOL_M
+                    or abs(got_u_end - float(exp_op.u_end_m)) > WALL_AXIS_TOL_M
+                    or abs(got_v_mid) > WALL_AXIS_TOL_M
+                ):
+                    errors.append(
+                        f"Opening {opening_el.Name}: host-local placement "
+                        f"u=[{got_u_start:.4f},{got_u_end:.4f}] v={got_v_mid:.4f} != expected "
+                        f"u=[{exp_op.u_start_m:.4f},{exp_op.u_end_m:.4f}] v=0"
+                    )
             if wall_seg is not None and depth_y <= wall_seg.thickness_m + 1e-4:
                 errors.append(
                     f"Opening {opening_el.Name}: depth {depth_y:.3f} m <= wall thickness "
@@ -512,7 +532,7 @@ def _run_roundtrip_geometry_audit(
             f"Missing expected IfcOpeningElement on {missing_o[0]} (OpeningID={missing_o[1]})"
         )
 
-    # Verify IfcDoor and IfcWindow parity + host, dimensions, and kind match
+    # Verify IfcDoor and IfcWindow parity + host, dimensions, and placement vs opening cut
     for ifc_cls, exp_kind in (("IfcDoor", "door"), ("IfcWindow", "window")):
         expected_fillings = {k: op for k, op in opening_by_key.items() if op.kind == exp_kind}
         seen_fillings: set[tuple[str, int]] = set()
@@ -552,12 +572,56 @@ def _run_roundtrip_geometry_audit(
                     f"{ifc_cls} {fill_el.Name}: size ({got_w:.4f}, {got_h:.4f}) != expected "
                     f"({exp_w:.4f}, {exp_h:.4f})"
                 )
+            fills_rels = getattr(fill_el, "FillsVoids", None) or ()
+            if fills_rels:
+                rel_op = getattr(fills_rels[0], "RelatingOpeningElement", None)
+                if rel_op is not None and rel_op.ObjectPlacement is not None:
+                    op_mat = np.asarray(
+                        util_placement.get_local_placement(rel_op.ObjectPlacement), dtype=np.float64
+                    )
+                    fill_mat = np.asarray(
+                        util_placement.get_local_placement(fill_el.ObjectPlacement),
+                        dtype=np.float64,
+                    )
+                    rel_f = np.linalg.inv(op_mat) @ fill_mat
+                    wall_seg = wall_by_key.get((storey_name, int(exp_op.host_wall_id)))
+                    exp_y = -0.5 * float(wall_seg.thickness_m) if wall_seg is not None else 0.0
+                    if (
+                        abs(float(rel_f[0, 3])) > WALL_AXIS_TOL_M
+                        or abs(float(rel_f[2, 3])) > WALL_AXIS_TOL_M
+                        or (wall_seg is not None and abs(float(rel_f[1, 3]) - exp_y) > 0.005)
+                    ):
+                        errors.append(
+                            f"{ifc_cls} {fill_el.Name}: placement offset "
+                            f"({rel_f[0, 3]:.4f}, {rel_f[1, 3]:.4f}, {rel_f[2, 3]:.4f}) "
+                            "misaligned with opening cut"
+                        )
         for missing_f in sorted(set(expected_fillings) - seen_fillings):
             errors.append(
                 f"Missing expected {ifc_cls} on {missing_f[0]} (OpeningID={missing_f[1]})"
             )
 
-    # Verify IfcSpace parity and triangulated floor area match within 1%
+    # Verify IfcSpace parity, triangulated floor area, and world-space footprint placement
+    try:
+        from shapely.geometry import Polygon as ShPolygon
+        from shapely.ops import unary_union as sh_unary_union
+
+        has_shapely = True
+    except ImportError:
+        has_shapely = False
+
+    def _curve_pts_h(curve: Any) -> np.ndarray:
+        if curve.is_a("IfcIndexedPolyCurve"):
+            coords = curve.Points.CoordList
+            return np.array(
+                [(float(pt[0]), float(pt[1]), 0.0, 1.0) for pt in coords],
+                dtype=np.float64,
+            )
+        return np.array(
+            [(float(p.Coordinates[0]), float(p.Coordinates[1]), 0.0, 1.0) for p in curve.Points],
+            dtype=np.float64,
+        )
+
     for space_el in ifc_model.by_type("IfcSpace"):
         parent = util_element.get_aggregate(space_el)
         storey_name = str(getattr(parent, "Name", "") or "")
@@ -572,8 +636,8 @@ def _run_roundtrip_geometry_audit(
         if got_area is None:
             errors.append(f"IfcSpace {space_el.Name}: failed to tessellate via ifcopenshell.geom")
             continue
-        best_idx = min(range(len(expected_list)), key=lambda i: abs(got_area - expected_list[i]))
-        expected_area = expected_list.pop(best_idx)
+        best_idx = min(range(len(expected_list)), key=lambda i: abs(got_area - expected_list[i][0]))
+        expected_area, exp_ext, exp_holes = expected_list.pop(best_idx)
         if expected_area <= 1e-4:
             continue
         rel_err = abs(got_area - expected_area) / expected_area
@@ -583,13 +647,112 @@ def _run_roundtrip_geometry_audit(
                 f"IfcSpace {space_el.Name}: area {got_area:.3f} m2 vs expected "
                 f"{expected_area:.3f} m2 (rel_err={rel_err:.4f} > 0.01)"
             )
+        if has_shapely and space_el.ObjectPlacement is not None:
+            sp_mat = np.asarray(
+                util_placement.get_local_placement(space_el.ObjectPlacement), dtype=np.float64
+            )
+            sp_rep = getattr(space_el, "Representation", None)
+            if sp_rep and sp_rep.Representations:
+                sp_solid = sp_rep.Representations[0].Items[0]
+                prof = getattr(sp_solid, "SweptArea", None)
+                if prof is not None and prof.is_a("IfcArbitraryClosedProfileDef"):
+                    local_pts = _curve_pts_h(prof.OuterCurve)
+                    world_pts = (local_pts @ sp_mat.T)[:, :2]
+                    got_holes_w: list[list[tuple[float, float]]] = []
+                    if prof.is_a("IfcArbitraryProfileDefWithVoids") and prof.InnerCurves:
+                        for ic in prof.InnerCurves:
+                            hp = _curve_pts_h(ic)
+                            got_holes_w.append([tuple(pt) for pt in (hp @ sp_mat.T)[:, :2]])
+                    got_poly = ShPolygon(world_pts.tolist(), got_holes_w).buffer(0.0)
+                    exp_poly = ShPolygon(exp_ext.tolist(), [h.tolist() for h in exp_holes]).buffer(
+                        0.0
+                    )
+                    sym_diff = float(got_poly.symmetric_difference(exp_poly).area)
+                    if sym_diff > max(0.02 * expected_area, 0.02):
+                        errors.append(
+                            f"IfcSpace {space_el.Name}: world footprint symmetric difference "
+                            f"{sym_diff:.3f} m2 exceeds tolerance"
+                        )
 
-    for room_key, rem_areas in sorted(room_by_key.items()):
-        for rem_a in rem_areas:
+    for room_key, rem_items in sorted(room_by_key.items()):
+        for rem_a, _, _ in rem_items:
             errors.append(
                 f"Missing expected IfcSpace '{room_key[1]}' on storey '{room_key[0]}' "
                 f"(expected net area {rem_a:.3f} m2)"
             )
+
+    # Verify IfcSlab top/bottom tessellated faces match 2D profile minus voids within 0.01 m2
+    if has_shapely:
+        slab_settings = ifc_geom.settings()
+        for slab_el in ifc_model.by_type("IfcSlab"):
+            rep = getattr(slab_el, "Representation", None)
+            if rep is None or not rep.Representations:
+                continue
+            solid = rep.Representations[0].Items[0]
+            prof = getattr(solid, "SweptArea", None)
+            if prof is None or not prof.is_a("IfcArbitraryClosedProfileDef"):
+                continue
+            sl_mat = np.asarray(
+                util_placement.get_local_placement(slab_el.ObjectPlacement), dtype=np.float64
+            )
+            pts_l = _curve_pts_h(prof.OuterCurve)
+            holes_l: list[list[tuple[float, float]]] = []
+            if prof.is_a("IfcArbitraryProfileDefWithVoids") and prof.InnerCurves:
+                for ic in prof.InnerCurves:
+                    hp = _curve_pts_h(ic)
+                    holes_l.append([tuple(pt) for pt in (hp @ sl_mat.T)[:, :2]])
+            prof_poly = ShPolygon((pts_l @ sl_mat.T)[:, :2].tolist(), holes_l).buffer(0.0)
+            for vrel in getattr(slab_el, "HasOpenings", None) or ():
+                vel = getattr(vrel, "RelatedOpeningElement", None)
+                if vel is None or not getattr(vel, "Representation", None):
+                    continue
+                v_solid = vel.Representation.Representations[0].Items[0]
+                v_prof = getattr(v_solid, "SweptArea", None)
+                if v_prof is not None and v_prof.is_a("IfcArbitraryClosedProfileDef"):
+                    v_mat = np.asarray(
+                        util_placement.get_local_placement(vel.ObjectPlacement), dtype=np.float64
+                    )
+                    vp = _curve_pts_h(v_prof.OuterCurve)
+                    prof_poly = prof_poly.difference(
+                        ShPolygon((vp @ v_mat.T)[:, :2].tolist()).buffer(0.0)
+                    )
+            try:
+                shape = ifc_geom.create_shape(slab_settings, slab_el)
+            except RuntimeError:
+                errors.append(f"IfcSlab {slab_el.Name}: failed to tessellate")
+                continue
+            verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
+            faces = np.asarray(shape.geometry.faces, dtype=np.int64).reshape(-1, 3)
+            if len(verts) == 0 or len(faces) == 0:
+                continue
+            verts_h = np.hstack([verts, np.ones((len(verts), 1), dtype=np.float64)])
+            verts_w = (verts_h @ sl_mat.T)[:, :3]
+            v0, v1, v2 = verts_w[faces[:, 0]], verts_w[faces[:, 1]], verts_w[faces[:, 2]]
+            cross = np.cross(v1 - v0, v2 - v0)
+            norms = np.linalg.norm(cross, axis=1)
+            valid = norms > 1e-12
+            nz = np.zeros(len(faces), dtype=np.float64)
+            nz[valid] = cross[valid, 2] / norms[valid]
+            for face_lbl, mask in (("top", nz > 0.9), ("bottom", nz < -0.9)):
+                tri_polys = [
+                    ShPolygon(
+                        [
+                            (float(verts_w[f[0], 0]), float(verts_w[f[0], 1])),
+                            (float(verts_w[f[1], 0]), float(verts_w[f[1], 1])),
+                            (float(verts_w[f[2], 0]), float(verts_w[f[2], 1])),
+                        ]
+                    )
+                    for f in faces[mask]
+                ]
+                if not tri_polys:
+                    continue
+                mesh_face = sh_unary_union(tri_polys).buffer(0.0)
+                sym_err = float(mesh_face.symmetric_difference(prof_poly).area)
+                if sym_err > 0.01:
+                    errors.append(
+                        f"IfcSlab {slab_el.Name} {face_lbl} face mismatch "
+                        f"{sym_err:.4f} m2 > 0.01 m2"
+                    )
 
     return len(errors) == 0, max_wall_err, max_space_rel_err, tuple(errors)
 
@@ -954,7 +1117,9 @@ def _sample_wall_xy(wall: WallSegment) -> tuple[np.ndarray, np.ndarray]:
 
 
 def audit_room_accessibility(graphs: Sequence[WallTopologyGraph]) -> dict[str, Any]:
-    """Build per-storey room-passage connectivity graphs and flag isolated spaces."""
+    """Build per-storey room-passage connectivity graphs via opposite-side normal probes."""
+    from laserscanverter.export.ifc4_archicad import compute_clear_room_geometry
+
     levels_out: list[dict[str, Any]] = []
     total_isolated = 0
 
@@ -980,21 +1145,45 @@ def audit_room_accessibility(graphs: Sequence[WallTopologyGraph]) -> dict[str, A
         has_external_entry = [False] * n_rooms
         passage_edges: list[tuple[str, str, int, str]] = []
 
-        # Helper to compute distance from opening midpoint to a room polygon.
         try:
             from shapely.geometry import Point, Polygon
 
-            room_polys = [
-                Polygon(
-                    r.exterior_xy.tolist(),
-                    [h.tolist() for h in r.holes_xy if len(h) >= 3],
-                )
-                for r in rooms
-            ]
+            room_polys = []
+            for r in rooms:
+                c_ext, c_holes, _, _ = compute_clear_room_geometry(r, graph.walls)
+                rp = Polygon(c_ext.tolist(), [h.tolist() for h in c_holes if len(h) >= 3])
+                if not rp.is_valid:
+                    rp = rp.buffer(0.0)
+                room_polys.append(rp)
             has_shapely = True
         except ImportError:
             room_polys = []
             has_shapely = False
+
+        def _probe_side_room(
+            p1: np.ndarray,
+            t_vec: np.ndarray,
+            n_vec: np.ndarray,
+            half_t: float,
+            u0: float,
+            u1: float,
+            sign: float,
+            r_polys: list[Any] = room_polys,
+        ) -> int | None:
+            votes: dict[int, int] = {}
+            for u_frac in (0.25, 0.50, 0.75):
+                u_pos = u0 + u_frac * (u1 - u0)
+                base_pt = p1 + u_pos * t_vec
+                for off_m in (0.05, 0.10, 0.15):
+                    pt = base_pt + sign * (half_t + off_m) * n_vec
+                    shp = Point(float(pt[0]), float(pt[1]))
+                    for r_idx, rp in enumerate(r_polys):
+                        if rp.covers(shp):
+                            votes[r_idx] = votes.get(r_idx, 0) + 1
+                            break
+            if not votes:
+                return None
+            return max(votes.items(), key=lambda kv: kv[1])[0]
 
         for op in graph.openings:
             if op.kind not in ("door", "full_opening"):
@@ -1002,38 +1191,48 @@ def audit_room_accessibility(graphs: Sequence[WallTopologyGraph]) -> dict[str, A
             host = wall_by_id.get(int(op.host_wall_id))
             if host is None:
                 continue
-            p1 = np.asarray(host.p1_xy, dtype=np.float64)
-            p2 = np.asarray(host.p2_xy, dtype=np.float64)
-            axis = p2 - p1
-            wlen = float(np.hypot(axis[0], axis[1]))
-            u_mid = 0.5 * (float(op.u_start_m) + float(op.u_end_m))
-            mid_xy = p1 + (axis / max(wlen, 1e-9)) * u_mid
-            tol = max(0.5 * float(host.thickness_m) + 0.35, 0.50)
+            if has_shapely and host.arc_radius_m is None:
+                p1 = np.asarray(host.p1_xy, dtype=np.float64)
+                p2 = np.asarray(host.p2_xy, dtype=np.float64)
+                axis = p2 - p1
+                wlen = float(np.hypot(axis[0], axis[1]))
+                if wlen < 1e-6:
+                    continue
+                t_vec = axis / wlen
+                n_vec = np.array([-t_vec[1], t_vec[0]], dtype=np.float64)
+                half_t = 0.5 * float(host.thickness_m)
+                r_pos = _probe_side_room(
+                    p1, t_vec, n_vec, half_t, float(op.u_start_m), float(op.u_end_m), +1.0
+                )
+                r_neg = _probe_side_room(
+                    p1, t_vec, n_vec, half_t, float(op.u_start_m), float(op.u_end_m), -1.0
+                )
+                if r_pos is not None and r_neg is not None and r_pos != r_neg:
+                    adj[r_pos].add(r_neg)
+                    adj[r_neg].add(r_pos)
+                    passage_edges.append(
+                        (rooms[r_pos].name, rooms[r_neg].name, int(op.opening_id), str(op.kind))
+                    )
+                elif r_pos is not None and r_neg is None:
+                    has_external_entry[r_pos] = True
+                elif r_neg is not None and r_pos is None:
+                    has_external_entry[r_neg] = True
+            else:
+                touching = [
+                    r_idx
+                    for r_idx, room in enumerate(rooms)
+                    if int(host.wall_id) in room.bounding_wall_ids
+                ]
+                if len(touching) == 2:
+                    ri, rj = touching[0], touching[1]
+                    adj[ri].add(rj)
+                    adj[rj].add(ri)
+                    passage_edges.append(
+                        (rooms[ri].name, rooms[rj].name, int(op.opening_id), str(op.kind))
+                    )
+                elif len(touching) == 1:
+                    has_external_entry[touching[0]] = True
 
-            touching: list[int] = []
-            for r_idx, room in enumerate(rooms):
-                if has_shapely:
-                    if (
-                        float(room_polys[r_idx].distance(Point(float(mid_xy[0]), float(mid_xy[1]))))
-                        <= tol
-                    ):
-                        touching.append(r_idx)
-                elif int(host.wall_id) in room.bounding_wall_ids:
-                    touching.append(r_idx)
-
-            if len(touching) >= 2:
-                for i in range(len(touching)):
-                    for j in range(i + 1, len(touching)):
-                        ri, rj = touching[i], touching[j]
-                        adj[ri].add(rj)
-                        adj[rj].add(ri)
-                        passage_edges.append(
-                            (rooms[ri].name, rooms[rj].name, int(op.opening_id), str(op.kind))
-                        )
-            elif len(touching) == 1:
-                has_external_entry[touching[0]] = True
-
-        # Connected components
         visited: set[int] = set()
         comp_count = 0
         for i in range(n_rooms):
@@ -1072,6 +1271,127 @@ def audit_room_accessibility(graphs: Sequence[WallTopologyGraph]) -> dict[str, A
     }
 
 
+def audit_fitting_slab_clearances(
+    ifc_path: Path | str,
+    *,
+    min_overlap_litres: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Audit IfcDoor and IfcWindow solids against IfcSlab solids for >1 L overlaps."""
+    try:
+        from shapely.geometry import Polygon as ShPolygon
+
+        ifcopenshell, _, _, util_element, util_placement, _ = _import_ifcopenshell_audit()
+    except ImportError:
+        return []
+
+    path = Path(ifc_path)
+    if not path.is_file():
+        return []
+    ifc_model = ifcopenshell.open(str(path))
+
+    slabs: list[tuple[str, float, float, Any]] = []
+    for slab_el in ifc_model.by_type("IfcSlab"):
+        rep = getattr(slab_el, "Representation", None)
+        if not rep or not rep.Representations:
+            continue
+        solid = rep.Representations[0].Items[0]
+        prof = getattr(solid, "SweptArea", None)
+        if prof is None or not prof.is_a("IfcArbitraryClosedProfileDef"):
+            continue
+        mat = np.asarray(
+            util_placement.get_local_placement(slab_el.ObjectPlacement), dtype=np.float64
+        )
+
+        def _curve_pts_h(curve: Any) -> np.ndarray:
+            if curve.is_a("IfcIndexedPolyCurve"):
+                return np.array(
+                    [(float(pt[0]), float(pt[1]), 0.0, 1.0) for pt in curve.Points.CoordList],
+                    dtype=np.float64,
+                )
+            return np.array(
+                [
+                    (float(p.Coordinates[0]), float(p.Coordinates[1]), 0.0, 1.0)
+                    for p in curve.Points
+                ],
+                dtype=np.float64,
+            )
+
+        pts_l = _curve_pts_h(prof.OuterCurve)
+        holes_l: list[list[tuple[float, float]]] = []
+        if prof.is_a("IfcArbitraryProfileDefWithVoids") and prof.InnerCurves:
+            for ic in prof.InnerCurves:
+                hp = _curve_pts_h(ic)
+                holes_l.append([tuple(pt) for pt in (hp @ mat.T)[:, :2]])
+        poly = ShPolygon((pts_l @ mat.T)[:, :2].tolist(), holes_l).buffer(0.0)
+        for vrel in getattr(slab_el, "HasOpenings", None) or ():
+            vel = getattr(vrel, "RelatedOpeningElement", None)
+            if vel is None or not getattr(vel, "Representation", None):
+                continue
+            v_solid = vel.Representation.Representations[0].Items[0]
+            v_prof = getattr(v_solid, "SweptArea", None)
+            if v_prof is not None and v_prof.is_a("IfcArbitraryClosedProfileDef"):
+                v_mat = np.asarray(
+                    util_placement.get_local_placement(vel.ObjectPlacement), dtype=np.float64
+                )
+                vp = _curve_pts_h(v_prof.OuterCurve)
+                poly = poly.difference(ShPolygon((vp @ v_mat.T)[:, :2].tolist()).buffer(0.0))
+        z0 = float(mat[2, 3])
+        z1 = z0 + float(solid.Depth)
+        slabs.append((str(slab_el.Name or "Slab"), z0, z1, poly))
+
+    if not slabs:
+        return []
+
+    overlaps: list[dict[str, Any]] = []
+    for cls_name in ("IfcDoor", "IfcWindow"):
+        for fill_el in ifc_model.by_type(cls_name):
+            w_m = float(getattr(fill_el, "OverallWidth", 0.0) or 0.0)
+            h_m = float(getattr(fill_el, "OverallHeight", 0.0) or 0.0)
+            if w_m <= 1e-4 or h_m <= 1e-4 or fill_el.ObjectPlacement is None:
+                continue
+            pset_lin = (
+                util_element.get_pset(
+                    fill_el,
+                    "Pset_DoorLiningProperties"
+                    if cls_name == "IfcDoor"
+                    else "Pset_WindowLiningProperties",
+                )
+                or {}
+            )
+            depth_m = float(pset_lin.get("LiningDepth") or 0.15)
+            mat = np.asarray(
+                util_placement.get_local_placement(fill_el.ObjectPlacement), dtype=np.float64
+            )
+            corners_l = np.array(
+                [
+                    [0.0, 0.0, 0.0, 1.0],
+                    [w_m, 0.0, 0.0, 1.0],
+                    [w_m, depth_m, 0.0, 1.0],
+                    [0.0, depth_m, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+            f_poly = ShPolygon((corners_l @ mat.T)[:, :2].tolist()).buffer(0.0)
+            fz0 = float(mat[2, 3])
+            fz1 = fz0 + h_m
+            for slab_name, sz0, sz1, s_poly in slabs:
+                z_ov = min(fz1, sz1) - max(fz0, sz0)
+                if z_ov <= 1e-4:
+                    continue
+                area_ov = float(f_poly.intersection(s_poly).area)
+                vol_l = area_ov * z_ov * 1000.0
+                if vol_l > min_overlap_litres:
+                    overlaps.append(
+                        {
+                            "fitting": str(fill_el.Name or cls_name),
+                            "kind": "door" if cls_name == "IfcDoor" else "window",
+                            "slab": slab_name,
+                            "overlap_litres": round(vol_l, 3),
+                        }
+                    )
+    return overlaps
+
+
 def write_qa_report(
     graphs: tuple[WallTopologyGraph, ...],
     validation: IFCValidationResult,
@@ -1087,6 +1407,7 @@ def write_qa_report(
     stage_python_alloc_mb: tuple[tuple[str, float], ...] = (),
     provenance: dict[str, Any] | None = None,
     opening_mutations: Sequence[dict[str, Any]] | None = None,
+    coverage_by_level: Sequence[dict[str, Any]] | None = None,
 ) -> ParametricBIMArtifact:
     """Write qa_summary.json, QA_REPORT.md, and optional PNG plan overlays."""
     out_root = Path(out_dir)
@@ -1166,6 +1487,23 @@ def write_qa_report(
         None if clearance_unavailable else len(opening_conflict_items)
     )
     room_access = audit_room_accessibility(graphs)
+    fitting_slab_overlaps = audit_fitting_slab_clearances(ifc_path)
+
+    if coverage_by_level:
+        tot_obs = sum(int(c.get("observed_hull_cells", 0)) for c in coverage_by_level)
+        tot_in = sum(int(c.get("covered_hull_cells", 0)) for c in coverage_by_level)
+        overall_cov = round(tot_in / tot_obs, 4) if tot_obs > 0 else None
+        coverage_payload: dict[str, Any] = {
+            "status": "measured_from_interior_hull" if overall_cov is not None else "unassessed",
+            "floor_coverage_frac": overall_cov,
+            "levels": list(coverage_by_level),
+        }
+    else:
+        coverage_payload = {
+            "status": "unassessed",
+            "floor_coverage_frac": None,
+            "levels": [],
+        }
 
     plot_paths: list[str] = []
     if render_plots:
@@ -1221,12 +1559,11 @@ def write_qa_report(
             "room_wall_overlap_count": room_wall_conflict_count,
             "room_wall_overlap_total_m2": round(total_room_wall_overlap_m2, 4),
             "isolated_room_count": int(room_access["isolated_room_count"]),
+            "fitting_slab_overlap_count": len(fitting_slab_overlaps),
+            "fitting_slab_overlaps": fitting_slab_overlaps,
         },
         "room_accessibility": room_access,
-        "coverage": {
-            "status": "unknown_without_reference_grid",
-            "floor_coverage_frac": None,
-        },
+        "coverage": coverage_payload,
         "walls": {
             "count": len(all_walls),
             "measured_count": len(measured_walls),

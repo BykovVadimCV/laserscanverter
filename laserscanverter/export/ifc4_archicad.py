@@ -318,6 +318,64 @@ def _room_wall_overlap_area(
     return float(room_poly.intersection(unary_union(wall_boxes)).area)
 
 
+def _normalize_slab_polygon(
+    poly: Any,
+    *,
+    grid_size_m: float = 1e-5,
+    min_area_m2: float = 0.05,
+) -> list[tuple[np.ndarray, tuple[np.ndarray, ...], Any]]:
+    """Snap slab polygon to a 0.01 mm grid while validating topology, holes, and area."""
+    import shapely
+    from shapely.geometry import Polygon
+
+    if not poly.is_valid:
+        poly = poly.buffer(0.0)
+    if poly.is_empty or poly.area < min_area_m2:
+        return []
+
+    orig_area = float(poly.area)
+    snapped = shapely.set_precision(poly, grid_size_m)
+    if not snapped.is_valid:
+        snapped = snapped.buffer(0.0)
+    if snapped.is_empty or abs(float(snapped.area) - orig_area) > max(0.01 * orig_area, 0.01):
+        snapped = poly
+
+    geoms: list[Any]
+    if snapped.geom_type == "Polygon":
+        geoms = [snapped]
+    elif snapped.geom_type in ("MultiPolygon", "GeometryCollection"):
+        geoms = [g for g in snapped.geoms if g.geom_type == "Polygon"]
+    else:
+        return []
+
+    out: list[tuple[np.ndarray, tuple[np.ndarray, ...], Any]] = []
+    for g in geoms:
+        if g.is_empty or g.area < min_area_m2:
+            continue
+        ec = np.asarray(g.exterior.coords, dtype=np.float64)
+        if len(ec) >= 2 and np.allclose(ec[0], ec[-1], atol=1e-9):
+            ec = ec[:-1]
+        # Drop any consecutive near-duplicate points
+        dedup_ec = [ec[0]]
+        for pt in ec[1:]:
+            if float(np.hypot(*(pt - dedup_ec[-1]))) > 1e-6:
+                dedup_ec.append(pt)
+        if len(dedup_ec) >= 2 and float(np.hypot(*(dedup_ec[0] - dedup_ec[-1]))) <= 1e-6:
+            dedup_ec.pop()
+        if len(dedup_ec) < 3:
+            continue
+        ext_ring = _orient_ring(np.asarray(dedup_ec, dtype=np.float64), ccw=True)
+        h_list: list[np.ndarray] = []
+        for interior in g.interiors:
+            hc = np.asarray(interior.coords, dtype=np.float64)
+            if len(hc) >= 2 and np.allclose(hc[0], hc[-1], atol=1e-9):
+                hc = hc[:-1]
+            if len(hc) >= 3 and Polygon(hc.tolist()).area >= min_area_m2:
+                h_list.append(_orient_ring(hc, ccw=False))
+        out.append((ext_ring, tuple(h_list), g))
+    return out
+
+
 def _clip_slab_against_claimed(
     ext_ccw: np.ndarray,
     holes_cw: tuple[np.ndarray, ...],
@@ -337,42 +395,15 @@ def _clip_slab_against_claimed(
     if poly.is_empty or poly.area < min_area_m2:
         return [], claimed_polys
 
-    if claimed_polys:
-        diff = poly.difference(unary_union(claimed_polys))
-    else:
-        diff = poly
-
+    diff = poly.difference(unary_union(claimed_polys)) if claimed_polys else poly
     if diff.is_empty:
         return [], claimed_polys
 
-    geoms = []
-    if diff.geom_type == "Polygon":
-        geoms = [diff]
-    elif diff.geom_type in ("MultiPolygon", "GeometryCollection"):
-        geoms = [g for g in diff.geoms if g.geom_type == "Polygon"]
-
     out_polys: list[tuple[np.ndarray, tuple[np.ndarray, ...]]] = []
     new_claimed = list(claimed_polys)
-    for g in geoms:
-        if not g.is_valid:
-            g = g.buffer(0.0)
-        if g.is_empty or g.area < min_area_m2 or g.geom_type != "Polygon":
-            continue
-        ec = np.asarray(g.exterior.coords, dtype=np.float64)
-        if len(ec) >= 2 and np.allclose(ec[0], ec[-1], atol=1e-9):
-            ec = ec[:-1]
-        if len(ec) < 3:
-            continue
-        ext_ring = _orient_ring(ec, ccw=True)
-        h_list: list[np.ndarray] = []
-        for interior in g.interiors:
-            hc = np.asarray(interior.coords, dtype=np.float64)
-            if len(hc) >= 2 and np.allclose(hc[0], hc[-1], atol=1e-9):
-                hc = hc[:-1]
-            if len(hc) >= 3:
-                h_list.append(_orient_ring(hc, ccw=False))
-        out_polys.append((ext_ring, tuple(h_list)))
-        new_claimed.append(g)
+    for ext_ring, holes_tup, norm_geom in _normalize_slab_polygon(diff, min_area_m2=min_area_m2):
+        out_polys.append((ext_ring, holes_tup))
+        new_claimed.append(norm_geom)
     return out_polys, new_claimed
 
 
@@ -775,17 +806,8 @@ def _build_slab_polygons(
         cleaned = poly.simplify(0.002, preserve_topology=True)
         if cleaned.is_empty or not isinstance(cleaned, Polygon):
             cleaned = poly
-        ext_coords = np.asarray(cleaned.exterior.coords[:-1], dtype=np.float64)
-        ext_ccw = _orient_ring(ext_coords, ccw=True)
-        if len(ext_ccw) < 3:
-            continue
-        holes_cw: list[np.ndarray] = []
-        for interior in cleaned.interiors:
-            hole_coords = np.asarray(interior.coords[:-1], dtype=np.float64)
-            hole_poly = Polygon(hole_coords.tolist())
-            if hole_poly.area >= 0.05 and len(hole_coords) >= 3:
-                holes_cw.append(_orient_ring(hole_coords, ccw=False))
-        out_slabs.append((ext_ccw, holes_cw))
+        for ext_ccw, holes_tup, _ in _normalize_slab_polygon(cleaned, min_area_m2=0.05):
+            out_slabs.append((ext_ccw, list(holes_tup)))
     return out_slabs
 
 
@@ -831,6 +853,12 @@ def _attach_opening_qa_pset(
     opening: OpeningElement,
 ) -> None:
     pset_qa = api["pset"].add_pset(ifc_file, product=product, name="Pset_LaserScanverterQA")
+    assumed_default = (
+        "SINGLE_SWING_LEFT"
+        if opening.kind == "door"
+        else ("SINGLE_PANEL" if opening.kind == "window" else "NONE")
+    )
+    needs_review = bool(opening.confidence < 0.50 or opening.source == "pano_prior_only")
     api["pset"].edit_pset(
         ifc_file,
         pset=pset_qa,
@@ -840,6 +868,9 @@ def _attach_opening_qa_pset(
             "OpeningSource": str(opening.source),
             "Confidence": float(round(opening.confidence, 4)),
             "PanoramaCount": int(len(opening.panorama_image_ids)),
+            "NeedsReview": needs_review,
+            "SwingOrPanelAssumed": bool(opening.kind in ("door", "window")),
+            "AssumedDefaultType": assumed_default,
         },
     )
 
@@ -1480,11 +1511,14 @@ def export_ifc4_archicad(
 
         # Top story ROOF slab
         if graph.level_id == top_level_id and (graph.rooms or graph.walls):
-            z_ceil_m = (
-                float(np.median([room.z_ceil_m for room in graph.rooms]))
-                if graph.rooms
-                else float(np.median([wall.z_top_m for wall in graph.walls]))
-            )
+            ceil_cands: list[float] = []
+            if graph.rooms:
+                ceil_cands.extend(float(room.z_ceil_m) for room in graph.rooms)
+            elif graph.walls:
+                ceil_cands.append(float(np.median([wall.z_top_m for wall in graph.walls])))
+            if graph.openings:
+                ceil_cands.extend(float(op.z_head_m) for op in graph.openings)
+            z_ceil_m = max(ceil_cands) if ceil_cands else 0.0
             roof_polys = _build_slab_polygons(list(graph.rooms), list(graph.walls))
             for p_idx, (ext_ccw, _) in enumerate(roof_polys):
                 roof_el = api["root"].create_entity(

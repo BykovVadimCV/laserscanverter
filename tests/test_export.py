@@ -938,3 +938,117 @@ def test_t5_u13_negative_controls_finite_cap_window_and_room_accessibility(tmp_p
     acc_iso = audit_room_accessibility((_make_graph(0, "L1", (w_div,), (), (), (r_left, r_right)),))
     assert acc_iso["isolated_room_count"] == 2
     assert acc_iso["levels"][0]["connected_component_count"] == 2
+
+
+def test_t5_u14_shifted_controls_slab_clearance_access_and_sliver_strip(tmp_path: Path) -> None:
+    """Verify shifted placement controls fail audit, roof clears tall windows, opposite-side
+    access rejects behind-wall rooms, opening QA flags defaults, and narrow strips are pruned.
+    """
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.util.element as util_el
+
+    from laserscanverter.contracts import is_export_accepted
+    from laserscanverter.export.qa_report import (
+        audit_fitting_slab_clearances,
+        audit_room_accessibility,
+    )
+    from laserscanverter.geometry.cellplan_milp import (
+        ArrangementCell,
+        AtomicEdge,
+        CellPlanConfig,
+        PlanarArrangement,
+        _cleanup_sliver_components,
+    )
+
+    # 1. Build a room with a tall window (head 2.85 m > room z_ceil 2.70 m) to verify RoofSlab
+    # clearance and opening QA assumption metadata.
+    ring = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]
+    walls = tuple(
+        _make_wall(i, ring[i], ring[(i + 1) % 4], thickness_m=0.20, z_top_m=3.0) for i in range(4)
+    )
+    room = _make_room(0, "Main", ring, wall_ids=(0, 1, 2, 3), z_ceil_m=2.70)
+    tall_win = OpeningElement(0, 0, "window", 1.0, 2.2, 0.90, 2.85, 0.9, "jamb_recess", ())
+    expected = _make_graph(0, "L1", walls, (), (tall_win,), (room,))
+    manifest = _make_manifest()
+
+    base_ifc = export_ifc4_archicad((expected,), manifest, tmp_path / "base.ifc")
+    base_audit = audit_ifc_export(base_ifc, (expected,), manifest)
+    assert is_export_accepted(base_audit), f"Base errors: {base_audit.geometry_errors}"
+    assert audit_fitting_slab_clearances(base_ifc) == []
+
+    # Verify opening QA Pset explicitly marks assumed default swing/panel type.
+    model = ifcopenshell.open(str(base_ifc))
+    wins = model.by_type("IfcWindow")
+    assert len(wins) == 1
+    qa_pset = util_el.get_pset(wins[0], "Pset_LaserScanverterQA") or {}
+    assert qa_pset.get("SwingOrPanelAssumed") is True
+    assert qa_pset.get("AssumedDefaultType") == "SINGLE_PANEL"
+    assert qa_pset.get("NeedsReview") is False
+
+    # 2. Synthetic +500 mm placement-shift negative controls must all FAIL audit_ifc_export.
+    for tag, entity_type in (
+        ("opening_shifted", "IfcOpeningElement"),
+        ("window_shifted", "IfcWindow"),
+        ("space_shifted", "IfcSpace"),
+    ):
+        m = ifcopenshell.open(str(base_ifc))
+        target_el = m.by_type(entity_type)[0]
+        loc = target_el.ObjectPlacement.RelativePlacement.Location
+        coords = list(loc.Coordinates)
+        coords[0] = float(coords[0]) + 0.50
+        loc.Coordinates = tuple(coords)
+        shifted_path = tmp_path / f"{tag}.ifc"
+        m.write(str(shifted_path))
+        shifted_audit = audit_ifc_export(shifted_path, (expected,), manifest)
+        assert shifted_audit.geometry_roundtrip_valid is False, f"{tag} should fail roundtrip"
+        assert is_export_accepted(shifted_audit) is False, f"{tag} should fail acceptance"
+
+    # 3. Opposite-side room accessibility: a 3rd room behind a wall near a doorway corner
+    # must NOT be falsely connected by midpoint proximity.
+    w_div = _make_wall(0, (2.0, 0.0), (2.0, 3.0), thickness_m=0.12, is_external=False)
+    w_top = _make_wall(1, (0.0, 3.0), (4.0, 3.0), thickness_m=0.12, is_external=False)
+    r_left = _make_room(
+        0, "Left", [(0.0, 0.0), (2.0, 0.0), (2.0, 3.0), (0.0, 3.0)], wall_ids=(0, 1)
+    )
+    r_right = _make_room(
+        1, "Right", [(2.0, 0.0), (4.0, 0.0), (4.0, 3.0), (2.0, 3.0)], wall_ids=(0, 1)
+    )
+    r_behind = _make_room(
+        2, "Behind", [(0.0, 3.0), (4.0, 3.0), (4.0, 6.0), (0.0, 6.0)], wall_ids=(1,)
+    )
+    # Door near the top end of w_div (y in [2.1, 2.95]): within 0.5 m of r_behind, but across w_div!
+    corner_door = OpeningElement(0, 0, "door", 2.1, 2.95, 0.0, 2.1, 0.9, "density_drop", ())
+    acc = audit_room_accessibility(
+        (_make_graph(0, "L1", (w_div, w_top), (), (corner_door,), (r_left, r_right, r_behind)),)
+    )
+    assert acc["isolated_room_count"] == 1
+    assert acc["levels"][0]["isolated_rooms"] == ["Behind"]
+
+    # 4. Narrow-strip sliver pruning: a 6.0 m x 0.20 m wall-core strip (1.20 m2 > 0.95 m2 gross
+    # area, 200 mm inscribed diameter < 350 mm) must be pruned by _cleanup_sliver_components.
+    strip_pts = np.array([[0.0, 0.0], [6.0, 0.0], [6.0, 0.20], [0.0, 0.20]], dtype=np.float64)
+    room_pts = np.array([[0.0, 0.20], [6.0, 0.20], [6.0, 4.20], [0.0, 4.20]], dtype=np.float64)
+    c_strip = ArrangementCell(0, (0, 1, 2, 3), strip_pts, 1.20, (3.0, 0.10), (0,), False)
+    c_room = ArrangementCell(1, (3, 2, 4, 5), room_pts, 24.0, (3.0, 2.20), (0,), False)
+    e_shared = AtomicEdge(0, 3, 2, (0.0, 0.20), (6.0, 0.20), 6.0, frozenset({0}), None, 0, 1)
+    arr = PlanarArrangement(
+        vertices_xy=np.array(
+            [[0.0, 0.0], [6.0, 0.0], [6.0, 0.20], [0.0, 0.20], [6.0, 4.20], [0.0, 4.20]],
+            dtype=np.float64,
+        ),
+        edges=(e_shared,),
+        cells=(c_strip, c_room),
+        sliver_count=0,
+    )
+    from types import SimpleNamespace
+
+    cells_on, _ = _cleanup_sliver_components(
+        arr,
+        np.array([True, True], dtype=np.bool_),
+        np.array([True], dtype=np.bool_),
+        np.array([0.90], dtype=np.float64),
+        SimpleNamespace(camera_origins_xy=np.empty((0, 2), dtype=np.float64)),  # type: ignore[arg-type]
+        CellPlanConfig(),
+    )
+    assert bool(cells_on[0]) is False
+    assert bool(cells_on[1]) is True
